@@ -1,12 +1,16 @@
 //! a worker-local executor. tasks, timers and relays share a single issuer.
 //! ordinary futures are polled only in Rust, including on the BPF paths.
+mod capacity;
+pub use capacity::{Issuer, Pressure, Ticket, issuer};
 mod notify;
+mod pressure;
+
 pub mod readiness;
 mod relay;
 mod task;
 pub mod time;
 
-pub use self::relay::relay;
+pub use self::relay::{Assignment, relay};
 pub use self::task::{Task, spawn, yield_now};
 
 use std::cell::{Cell, RefCell};
@@ -21,7 +25,7 @@ use std::time::Instant;
 use self::notify::{Clock, Ready};
 use self::relay::Completion;
 use self::task::Runnable;
-use super::{Backend, MAX_RELAYS, Pool, Strategy, Window, pool};
+use super::{MAX_RELAYS, Strategy, pool::Pool};
 
 thread_local! {
     static CURRENT: RefCell<Weak<Local>> = const { RefCell::new(Weak::new()) };
@@ -40,13 +44,13 @@ impl Drop for Enter {
 }
 
 struct Local {
-    pool: RefCell<Pool<u64>>,
+    pool: RefCell<Pool>,
+    issuer: Issuer,
     waits: RefCell<readiness::Waits>,
     ready: Arc<Ready>,
     next: Cell<u64>,
     tasks: RefCell<HashMap<u64, Runnable>>,
     timers: RefCell<BTreeMap<(Instant, u64), Waker>>,
-    admissions: RefCell<BTreeMap<u64, Waker>>,
     relays: RefCell<HashMap<u64, Completion>>,
 }
 
@@ -104,37 +108,66 @@ impl Local {
 pub struct Runtime {
     local: Rc<Local>,
     clock: Clock,
+    monitor: pressure::Monitor,
     capacity: usize,
 }
 
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.local.issuer.close();
+    }
+}
+
 impl Runtime {
-    /// use the unprivileged splice path unless a strategy is requested.
+    /// choose the resident data path once at worker creation.
     pub fn new() -> io::Result<Self> {
-        Self::with_strategy(Strategy::Splice(Backend::User, Window::Small), MAX_RELAYS)
+        Self::with_capacity(MAX_RELAYS)
     }
 
-    /// fix one strategy for this worker. BPF setup errors reach the caller.
-    pub fn with_strategy(strategy: Strategy, capacity: usize) -> io::Result<Self> {
-        let pool = RefCell::new(strategy.pool(capacity)?);
+    /// limit concurrent transfers without choosing a particular driver.
+    pub fn with_capacity(capacity: usize) -> io::Result<Self> {
+        Self::build(capacity, None)
+    }
+
+    /// spread resident drivers across a group of peers at startup.
+    pub fn worker(capacity: usize, index: usize, workers: usize) -> io::Result<Self> {
+        // an out-of-range issuer would publish a role for the wrong slot.
+        if index >= workers {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::build(capacity, (workers > 1).then_some(index))
+    }
+
+    fn build(capacity: usize, index: Option<usize>) -> io::Result<Self> {
+        let fallback = Strategy::Splice;
+        let strategy = match index.map(|i| i % 4) {
+            None | Some(0 | 2) => Strategy::Multishot,
+            Some(1) => Strategy::BpfSplice,
+            _ => fallback,
+        };
+        let (pool, setup_error) = match Pool::new(strategy, capacity) {
+            Err(e) if strategy != fallback => (Pool::new(fallback, capacity)?, Some(e)),
+            other => (other?, None),
+        };
+        let issuer = Issuer::new(capacity, pool.strategy, setup_error);
         let ready = Ready::new()?;
         let clock = Clock::new(&ready)?;
         let local = Rc::new(Local {
-            pool,
+            pool: RefCell::new(pool),
+            issuer,
             waits: RefCell::default(),
             ready,
             next: Cell::default(),
             tasks: RefCell::default(),
             timers: RefCell::default(),
-            admissions: RefCell::default(),
             relays: RefCell::default(),
         });
-        Ok(Self { local, clock, capacity })
-    }
-
-    /// change a compatible tuning between runs while no relay is active.
-    /// reuse the same ring, including any locked buffer descriptor pages.
-    pub fn retune(&mut self, strategy: Strategy) -> io::Result<()> {
-        self.local.pool.borrow_mut().retune(strategy)
+        Ok(Self {
+            local,
+            clock,
+            capacity,
+            monitor: pressure::Monitor::default(),
+        })
     }
 
     /// drive a borrowed root together with local tasks. the outer result
@@ -147,6 +180,7 @@ impl Runtime {
         let local = &self.local;
         CURRENT.set(Rc::downgrade(local));
         let _enter = Enter;
+        self.monitor.reset(&mut self.clock.control.probe);
         let mut root = pin!(root);
         let root_id = local.id();
         local.ready.signal(root_id).wake();
@@ -159,13 +193,15 @@ impl Runtime {
                 if polls == 8 && notify::urgent(local.next_deadline()) {
                     break;
                 }
-                let Some(signal) = local.ready.pop() else { break };
+                let Some((signal, queued, pending)) = local.ready.pop() else { break };
+                self.monitor.poll(queued, pending);
                 let id = signal.id;
                 let waker = Waker::from(signal);
                 if id == root_id {
                     if let Poll::Ready(output) =
                         root.as_mut().poll(&mut Context::from_waker(&waker))
                     {
+                        self.monitor.publish(&local.issuer, Instant::now());
                         return Ok(output);
                     }
                 } else {
@@ -179,21 +215,26 @@ impl Runtime {
                 }
             }
 
-            let next = local.next_deadline();
+            let next = self.monitor.update(&local.issuer, local.next_deadline());
             let more = local.waits.borrow_mut().prepare(&mut self.clock.control);
             let active = local.pool.borrow().available() < self.capacity
-                || self.clock.control.count > 0;
+                || local.waits.borrow().active();
             if !local.ready.prepare(active, more) {
                 continue;
             }
             self.clock.arm(next)?;
-            let result =
-                pool::turn(&mut local.pool.borrow_mut(), &mut self.clock.control);
+            let begin = Instant::now();
+            self.monitor.begin(&mut self.clock.control.probe, begin);
+            let result = local.pool.borrow_mut().turn(&mut self.clock.control);
             local.ready.resume();
-            if let Some((id, report)) = result? {
+            let result = result?;
+            self.monitor
+                .finish(&mut self.clock.control.probe, begin, Instant::now());
+            if let Some((id, report)) = result {
                 local.complete(id, report);
             }
-            let wake = local.waits.borrow_mut().finish(&self.clock.control)?;
+            let (wake, retired) = local.waits.borrow_mut().finish(&self.clock.control)?;
+            drop(retired);
             if let Some(waker) = wake {
                 waker.wake();
             }

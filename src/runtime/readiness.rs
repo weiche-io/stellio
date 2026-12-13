@@ -1,16 +1,17 @@
 //! one-shot readiness for nonblocking sockets. the ring sees no borrowed buffers.
 use std::collections::{HashMap, VecDeque};
-use std::future::poll_fn;
 use std::io;
 use std::os::fd::AsRawFd;
+use std::pin::Pin;
 use std::rc::{Rc, Weak};
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 
 use super::super::{Control, Interest, POLL_CANCEL};
-use super::{Local, current};
+use super::{Local, Ticket, current};
 
 struct Entry {
     socket: Rc<dyn AsRawFd>,
+    ticket: Option<Ticket>,
     mask: u32,
     submitted: bool,
     waker: Option<Waker>,
@@ -24,6 +25,11 @@ pub struct Waits {
 }
 
 impl Waits {
+    /// a socket can still have a live kernel poll after its submission turn.
+    pub fn active(&self) -> bool {
+        !self.live.is_empty()
+    }
+
     /// fill the command stack in reverse so the driver submits in FIFO order.
     pub fn prepare(&mut self, control: &mut Control) -> bool {
         control.completed = 0;
@@ -42,16 +48,19 @@ impl Waits {
         !self.pending.is_empty()
     }
 
-    pub fn finish(&mut self, control: &Control) -> io::Result<Option<Waker>> {
+    pub fn finish(
+        &mut self,
+        control: &Control,
+    ) -> io::Result<(Option<Waker>, Option<Ticket>)> {
         let tag = control.completed;
         if tag == 0 {
-            return Ok(None);
+            return Ok((None, None));
         }
         if tag == POLL_CANCEL {
             // cancellation can race an already completed poll. any other
             // failure risks leaving an abandoned listener open indefinitely.
             match -control.result {
-                0 | libc::ENOENT | libc::EALREADY => return Ok(None),
+                0 | libc::ENOENT | libc::EALREADY => return Ok((None, None)),
                 e => return Err(io::Error::from_raw_os_error(e)),
             }
         }
@@ -62,16 +71,41 @@ impl Waits {
             .ok_or_else(|| io::Error::other("unknown socket poll"))?;
         entry.result = Some(control.result);
         let waker = entry.waker.take();
-        if waker.is_none() {
-            self.live.remove(&tag);
-        }
-        Ok(waker)
+        // retire the socket first and release application guards after
+        // the caller has dropped its mutable borrow of the wait table.
+        let ticket =
+            if waker.is_none() { self.live.remove(&tag).unwrap().ticket } else { None };
+        Ok((waker, ticket))
     }
 }
 
-struct Registration {
+pub struct Registration {
     owner: Weak<Local>,
     tag: u64,
+}
+
+impl Registration {
+    /// lend the reservation to this poll until the socket can safely move on.
+    pub(crate) async fn holding(
+        mut self,
+        ticket: Option<Ticket>,
+    ) -> io::Result<Option<Ticket>> {
+        if ticket.is_none() {
+            self.await?;
+            return Ok(None);
+        }
+        current().waits.borrow_mut().live.get_mut(&self.tag).unwrap().ticket = ticket;
+        (&mut self).await?;
+        let guard = current()
+            .waits
+            .borrow_mut()
+            .live
+            .get_mut(&self.tag)
+            .unwrap()
+            .ticket
+            .take();
+        Ok(guard)
+    }
 }
 
 impl Drop for Registration {
@@ -84,37 +118,43 @@ impl Drop for Registration {
             entry.waker = None;
             waits.pending.push_back(self.tag);
         } else {
-            waits.live.remove(&self.tag);
+            let retired = waits.live.remove(&self.tag);
+            drop(waits);
+            drop(retired);
         }
     }
 }
 
-pub async fn wait(socket: Rc<impl AsRawFd + 'static>, events: i16) -> io::Result<()> {
-    let registration = {
-        let local = current();
-        // tags cannot overlap the fixed eventfd, timerfd or cancellation tags.
-        let tag = local
-            .id()
-            .checked_add(POLL_CANCEL + 1)
-            .expect("poll tag space exhausted");
+pub fn wait(socket: Rc<impl AsRawFd + 'static>, events: i16) -> Registration {
+    let local = current();
+    // tags cannot overlap the fixed eventfd, timerfd or cancellation tags.
+    let tag = local
+        .id()
+        .checked_add(POLL_CANCEL + 1)
+        .expect("poll tag space exhausted");
+    let mut waits = local.waits.borrow_mut();
+    waits.pending.push_back(tag);
+    waits.live.insert(
+        tag,
+        Entry {
+            socket,
+            ticket: None,
+            mask: events as u32,
+            submitted: false,
+            waker: None,
+            result: None,
+        },
+    );
+    Registration { owner: Rc::downgrade(&local), tag }
+}
+
+impl Future for Registration {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let local = self.owner.upgrade().expect("poll outlived its worker");
         let mut waits = local.waits.borrow_mut();
-        waits.pending.push_back(tag);
-        waits.live.insert(
-            tag,
-            Entry {
-                socket,
-                mask: events as u32,
-                submitted: false,
-                waker: None,
-                result: None,
-            },
-        );
-        Registration { owner: Rc::downgrade(&local), tag }
-    };
-    poll_fn(|cx| {
-        let local = registration.owner.upgrade().expect("poll outlived its worker");
-        let mut waits = local.waits.borrow_mut();
-        let entry = waits.live.get_mut(&registration.tag).unwrap();
+        let entry = waits.live.get_mut(&self.tag).unwrap();
         match entry.result {
             // readiness includes HUP and ERR. the following socket operation
             // determines whether this means EOF or a transport error.
@@ -125,6 +165,5 @@ pub async fn wait(socket: Rc<impl AsRawFd + 'static>, events: i16) -> io::Result
                 Poll::Pending
             }
         }
-    })
-    .await
+    }
 }

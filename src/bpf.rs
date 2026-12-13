@@ -8,7 +8,7 @@ use std::ptr::{self, NonNull};
 use libbpf_sys as bpf;
 use linux_raw_sys::io_uring as uring;
 
-use super::plan::Batch;
+use super::splice::Batch;
 use super::{MAX_RELAYS, Scheduler};
 
 const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flow.bpf.o"));
@@ -175,6 +175,10 @@ impl Bpf {
 }
 
 impl Scheduler for Bpf {
+    fn progress(&mut self, id: usize) -> super::RelayProgress {
+        self.0.state().slots[id].progress()
+    }
+
     fn schedule(&mut self, id: usize, batch: Batch) {
         let state = self.0.state();
         state.slots[id] = batch;
@@ -191,14 +195,7 @@ impl Scheduler for Bpf {
 
     fn turn(&mut self, control: &mut super::Control) -> io::Result<(u64, bool)> {
         self.0.state().control = *control;
-        let enters = self.wait(1)?;
-        let state = self.0.state();
-        *control = state.control;
-        Ok((enters, state.completed != 0))
-    }
-
-    fn wait(&mut self, count: usize) -> io::Result<u64> {
-        self.0.state().goal = count as u32;
+        self.0.state().goal = 1;
         let enters = self.0.enter()?;
         let fatal = self.0.state().fatal;
         // a failed submission can leave a sibling pending. retire the driver
@@ -206,6 +203,8 @@ impl Scheduler for Bpf {
         if fatal < 0 {
             return Err(io::Error::from_raw_os_error(-fatal));
         }
-        Ok(enters)
+        let state = self.0.state();
+        *control = state.control;
+        Ok((enters, state.completed != 0))
     }
 }

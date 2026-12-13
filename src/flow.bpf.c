@@ -1,27 +1,17 @@
 #include "loop.h"
 
-/* the instruction and program layouts mirror plan.rs */
-#define CAPACITY 16
-struct instruction {
-	__u64 limit, result;
-	__u32 code;
-	__s32 input, fd;
-	__u32 eof;
-};
-
-struct program {
-	struct instruction steps[CAPACITY];
-	__u64 completions;
-	__u32 len, pc;
-	__s32 reader, writer;
-	__u32 window, buffered, grows, shrinks, pending;
+/* fixed layout shared with splice.rs */
+struct lane {
+	__u64 bytes, completions;
+	__s32 input, output, reader, writer;
+	__u32 window, buffered, pending;
 	__s32 error;
-	__u32 polling, read_waits, write_waits, reserved;
+	__u32 polling, read_waits, write_waits, eof, done;
 };
 
 struct batch {
-	struct program branches[2];
-	__u32 cancel, reserved;
+	struct lane branches[2];
+	__u32 cancel;
 };
 
 #define SLOTS 1024
@@ -43,9 +33,9 @@ static __noinline int fatal(int error)
 	return IOU_LOOP_STOP;
 }
 
-static __always_inline int ready(struct program *p)
+static __always_inline int ready(struct lane *p)
 {
-	return !p->pending && p->pc < p->len;
+	return !p->pending && !p->done;
 }
 
 static __always_inline int failed(struct batch *job)
@@ -53,39 +43,19 @@ static __always_inline int failed(struct batch *job)
 	return job->branches[0].error || job->branches[1].error;
 }
 
-static __always_inline __u32 demand(struct program *p, struct instruction *op)
+/* charge the relay once even when both outputs are waiting. */
+static __always_inline int blocked(struct batch *job)
 {
-	__u64 left = op->limit - op->result;
-
-	return left < p->window ? left : p->window;
+	struct lane *a = &job->branches[0], *b = &job->branches[1];
+	return !failed(job) && ((a->buffered && a->polling) ||
+				(b->buffered && b->polling));
 }
 
-static __always_inline void tune(struct program *p, struct instruction *op, __u32 n)
+static __always_inline void complete_op(struct lane *p, int n)
 {
-	/* a truncated final request says nothing about supply */
-	if (n == p->window && p->window < 65536) {
-		p->window *= 2;
-		p->grows++;
-	} else if (n < demand(p, op) / 2 && p->window > 4096) {
-		p->window /= 2;
-		p->shrinks++;
-	}
-}
-
-static __always_inline void complete_op(struct program *p, int n)
-{
-	__u32 pc = p->pc;
-
-	/* bound every dynamic instruction lookup in the writable map */
-	if (pc >= CAPACITY) {
-		p->error = -E2BIG;
-		return;
-	}
-	struct instruction *op = &p->steps[pc];
-
 	p->completions++;
 	/* retain the pipe cursor while a socket is backpressured */
-	if (n == -EAGAIN && op->code == IORING_OP_SPLICE && !p->polling) {
+	if (n == -EAGAIN && !p->eof && !p->polling) {
 		p->polling = 1;
 		if (p->buffered)
 			p->write_waits++;
@@ -95,68 +65,43 @@ static __always_inline void complete_op(struct program *p, int n)
 		p->error = n;
 	} else if (p->polling) {
 		p->polling = 0;
-	} else if (op->code != IORING_OP_SPLICE) {
-		op->result = n;
-		p->pc++;
+	} else if (p->eof) {
+		p->done = 1;
 	} else if (p->buffered) {
 		/* zero output cannot drain the private pipe */
 		if (!n)
 			p->error = -EIO;
-		op->result += n;
+		p->bytes += n;
 		p->buffered -= n;
 	} else if (!n) {
-		op->eof = 1;
-		p->pc++;
+		p->eof = 1;
 	} else {
-		tune(p, op, n);
+		if (n == p->window && p->window < 65536)
+			p->window *= 2;
+		else if (n < p->window / 2 && p->window > 4096)
+			p->window /= 2;
 		p->buffered = n;
 	}
 }
 
-static __always_inline int prepare(struct program *p, struct io_uring_sqe *sqe)
+static __always_inline void prepare(struct lane *p, struct io_uring_sqe *sqe)
 {
-	__u32 pc = p->pc;
-
-	/* the map may change between callbacks. recheck before indexing */
-	if (pc >= CAPACITY)
-		return -E2BIG;
-	struct instruction *op = &p->steps[pc];
-
-	*sqe = (struct io_uring_sqe){ .fd = op->fd };
-	switch (op->code) {
-	case IORING_OP_SPLICE:
-		if (op->result == op->limit) {
-			p->pc++;
-			return 0;
-		}
-		if (p->polling) {
-			sqe->opcode = IORING_OP_POLL_ADD;
-			sqe->fd = p->buffered ? op->fd : op->input;
-			sqe->poll_events = p->buffered ? POLLOUT : POLLIN;
-			break;
-		}
-		sqe->opcode = IORING_OP_SPLICE;
-		sqe->splice_fd_in = p->buffered ? p->reader : op->input;
-		sqe->fd = p->buffered ? op->fd : p->writer;
-		sqe->splice_off_in = -1;
-		sqe->off = -1;
-		sqe->len = p->buffered ? p->buffered : demand(p, op);
-		break;
-	case IORING_OP_POLL_ADD:
-		sqe->opcode = IORING_OP_POLL_ADD;
-		sqe->poll_events = op->input;
-		break;
-	case IORING_OP_FSYNC:
-		sqe->opcode = IORING_OP_FSYNC;
-		break;
-	case IORING_OP_SHUTDOWN:
+	*sqe = (struct io_uring_sqe){ .fd = p->output };
+	if (p->eof) {
 		sqe->opcode = IORING_OP_SHUTDOWN;
 		sqe->len = 1; /* SHUT_WR */
-		break;
-	default:
-		return -EINVAL;
+	} else if (p->polling) {
+		sqe->opcode = IORING_OP_POLL_ADD;
+		sqe->fd = p->buffered ? p->output : p->input;
+		sqe->poll_events = p->buffered ? POLLOUT : POLLIN;
+	} else {
+		sqe->opcode = IORING_OP_SPLICE;
+		sqe->splice_fd_in = p->buffered ? p->reader : p->input;
+		sqe->fd = p->buffered ? p->output : p->writer;
+		sqe->splice_off_in = -1;
+		sqe->off = -1;
+		sqe->len = p->buffered ? p->buffered : p->window;
 	}
-	return 1;
 }
 
 SEC("struct_ops.s/step")
@@ -176,6 +121,8 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 	struct io_uring_cqe *event = !pool.queued && *head != *tail ? &entries[*head & cq.mask] : 0;
 	int action = control_step(&pool.control, ring, sqe, event, head, wait);
 
+	if (action == IOU_LOOP_STOP)
+		return stopped(&pool.control, head, tail);
 	if (action != -1)
 		return action < 0 ? fatal(action) : action;
 
@@ -211,19 +158,26 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 	if (slot >= SLOTS)
 		return fatal(-EPROTO);
 	struct batch *job = &pool.slots[slot];
-	struct program *a = &job->branches[0], *b = &job->branches[1];
+	struct lane *a = &job->branches[0], *b = &job->branches[1];
 	__u64 key = (__u64)slot << 2;
 
 	if (completion) {
+		/* a readiness poll reuses the splice tag and can return positive bits. */
+		struct lane *pending = lane ? b : a;
+		int before = blocked(job);
+		consumed(&pool.control, lane != CANCEL && !failed(job) && n > 0 && !pending->polling &&
+			 !pending->eof);
 		if (lane == CANCEL) {
 			job->cancel = 2;
 		} else {
-			struct program *p = lane ? b : a;
+			struct lane *p = lane ? b : a;
 
 			p->pending = 0;
 			if (!failed(job))
 				complete_op(p, n);
 		}
+		if (pool.control.budget)
+			pool.control.probe.stalled += blocked(job) - before;
 	}
 
 	int submit = 0;
@@ -242,12 +196,10 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 		}
 	} else if (ready(a) || ready(b)) {
 		__u32 id = !ready(a);
-		struct program *p = id ? b : a;
+		struct lane *p = id ? b : a;
 
-		submit = prepare(p, sqe);
-		if (submit < 0)
-			return fatal(submit);
-		p->pending = submit;
+		prepare(p, sqe);
+		p->pending = submit = 1;
 		sqe->user_data = key | id;
 	}
 
@@ -260,7 +212,7 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 	}
 
 	if (!failed(job) && (ready(a) || ready(b))) {
-		/* a zero-length copy or a fresh sibling needs another turn */
+		/* a fresh sibling needs another turn */
 		pool.start[queued] = slot;
 		pool.queued = ++queued;
 	} else if (!a->pending && !b->pending && job->cancel != 1) {
@@ -272,7 +224,7 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 		pool.done[done] = slot;
 		pool.completed = ++done;
 		if (done == pool.goal)
-			return IOU_LOOP_STOP;
+			return stopped(&pool.control, head, tail);
 	}
 	wait->cq_wait_idx = *head + !queued;
 	return IOU_LOOP_CONTINUE;

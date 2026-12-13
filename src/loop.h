@@ -35,6 +35,11 @@ struct interest {
 	__u32 mask;
 };
 
+/* FIFO lengths observed on the last two returns to the executor. */
+struct probe {
+	__u32 prev, older, taken, data, carried, twice, left, stalled;
+};
+
 struct control {
 	__s32 fd[2];
 	__u32 armed, budget;
@@ -42,7 +47,31 @@ struct control {
 	__u32 count;
 	__s32 result;
 	__u64 completed;
+	struct probe probe;
 };
+
+/* consume control events too. only payload counts toward data backlog. */
+static __always_inline void consumed(struct control *c, int payload)
+{
+	if (!c->budget)
+		return;
+	struct probe *p = &c->probe;
+	__u32 i = p->taken++;
+
+	if (payload) {
+		p->data++;
+		p->carried += i < p->prev;
+		p->twice += i < p->older;
+	}
+}
+
+/* keep the map store separate from the loop parameter store. clang
+ * merging the two exits creates incompatible verifier pointer types. */
+static __noinline int stopped(struct control *c, __u32 *head, __u32 *tail)
+{
+	c->probe.left = *tail - *head;
+	return IOU_LOOP_STOP;
+}
 
 /* return -1 to continue the ordinary relay step, or a loop action.
  * the caller handles negative submission and poll errors below -1. */
@@ -107,6 +136,7 @@ static __always_inline int control_step(struct control *c, struct iou_ctx *ring,
 		c->completed = event->user_data;
 		c->result = event->res;
 		++*head;
+		consumed(c, 0);
 		return IOU_LOOP_STOP;
 	}
 	if (event && (event->user_data == CONTROL_TAG ||
@@ -115,6 +145,7 @@ static __always_inline int control_step(struct control *c, struct iou_ctx *ring,
 			return -EIO;
 		c->armed &= ~(1U << (event->user_data & 1));
 		++*head;
+		consumed(c, 0);
 		return IOU_LOOP_STOP;
 	}
 	return -1;

@@ -8,8 +8,6 @@ use std::os::fd::AsRawFd;
 use self::buffers::{Buffers, COUNT};
 use super::{MAX_RELAYS, Relay, bpf::Ring};
 
-pub const HALF: u32 = COUNT as u32 / 2;
-
 const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/multishot.bpf.o"));
 
 /// buffer ownership and backpressure in one direction of a TCP relay.
@@ -59,7 +57,6 @@ struct Transfer {
     error: i32,
     live: u32,
     cancelling: u32,
-    rearm: u32,
 }
 
 #[repr(C)]
@@ -106,17 +103,11 @@ impl Multishot {
         Ok(Self { ring, buffers: Some(buffers), capacity })
     }
 
-    pub fn schedule(
-        &mut self,
-        slot: usize,
-        client: &TcpStream,
-        upstream: &TcpStream,
-        rearm: u32,
-    ) {
+    pub fn schedule(&mut self, slot: usize, client: &TcpStream, upstream: &TcpStream) {
         let buffers = self.buffers.as_ref().unwrap();
         let state = self.ring.state();
         let transfer = &mut state.slots[slot];
-        *transfer = Transfer { rearm, ..Transfer::default() };
+        *transfer = Transfer::default();
         for (id, (from, to)) in
             [(client, upstream), (upstream, client)].into_iter().enumerate()
         {
@@ -137,23 +128,45 @@ impl Multishot {
         state.queued += 1;
     }
 
-    pub fn turn(&mut self, control: &mut super::Control) -> io::Result<(u64, bool)> {
-        self.ring.state().control = *control;
-        let enters = self.wait(1)?;
-        let state = self.ring.state();
-        *control = state.control;
-        Ok((enters, state.completed != 0))
+    pub fn progress(&mut self, id: usize) -> super::RelayProgress {
+        let slot = &self.ring.state().slots[id];
+        let [up, down] = &slot.lanes;
+        // partially sent data is still in the first outstanding descriptor.
+        let queued = (up.recycled..up.received)
+            .map(|i| u64::from(up.lengths[i as usize % COUNT]))
+            .sum::<u64>();
+        super::RelayProgress {
+            // after ENOBUFS, a partial drain may leave fewer than COUNT
+            // descriptors in use while a pending send still prevents rearm.
+            backpressured: slot.error == 0
+                && [up, down].iter().any(|p| {
+                    let outstanding = p.received - p.recycled;
+                    outstanding >= COUNT as u64
+                        || (p.receiving == 0 && p.eof == 0 && outstanding > 0)
+                }),
+            upload: up.bytes + queued - u64::from(up.offset),
+            download: down.bytes,
+            up_eof: up.eof != 0,
+            down_eof: down.done != 0,
+            completions: slot.completions,
+            starved: up.starved + down.starved,
+            short_sends: up.short_sends + down.short_sends,
+            ..Default::default()
+        }
     }
 
-    pub fn wait(&mut self, count: usize) -> io::Result<u64> {
-        self.ring.state().goal = count as u32;
+    pub fn turn(&mut self, control: &mut super::Control) -> io::Result<(u64, bool)> {
+        self.ring.state().control = *control;
+        self.ring.state().goal = 1;
         let enters = self.ring.enter()?;
         let fatal = self.ring.state().fatal;
         // protocol or submission failures invalidate the entire ring.
         if fatal < 0 {
             return Err(io::Error::from_raw_os_error(-fatal));
         }
-        Ok(enters)
+        let state = self.ring.state();
+        *control = state.control;
+        Ok((enters, state.completed != 0))
     }
 
     pub fn pop(&mut self) -> io::Result<(usize, io::Result<Relay>)> {

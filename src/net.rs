@@ -1,5 +1,10 @@
-//! nonblocking TCP on the current worker. only readiness waits enter the ring.
+//! nonblocking TCP and UDP on the current worker. only readiness waits enter the ring.
 //! a pending operation never lends a caller's slice to the kernel.
+mod poll;
+mod udp;
+pub use self::poll::PollSocket;
+pub use self::udp::UdpSocket;
+
 use std::io::{self, Read, Write};
 use std::net::{self, Shutdown, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
@@ -8,7 +13,7 @@ use std::rc::Rc;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::runtime::readiness::wait;
-use super::{Relay, Result, relay};
+use super::{Relay, Ticket, relay};
 
 /// a local TCP listener. an unspecified IPv6 address also accepts IPv4 peers.
 pub struct TcpListener(Rc<net::TcpListener>);
@@ -56,6 +61,13 @@ impl AsRawFd for TcpStream {
 impl TcpStream {
     /// connect to a resolved peer without blocking the issuer.
     pub async fn connect(address: SocketAddr) -> io::Result<Self> {
+        Self::opening(address, None).await.map(|(stream, _)| stream)
+    }
+
+    async fn opening(
+        address: SocketAddr,
+        mut ticket: Option<Ticket>,
+    ) -> io::Result<(Self, Option<Ticket>)> {
         let remote = SockAddr::from(address);
         let socket = Socket::new(remote.domain(), Type::STREAM, Some(Protocol::TCP))?;
         socket.set_nonblocking(true)?;
@@ -66,18 +78,23 @@ impl TcpStream {
         };
         let stream = Self(Rc::new(socket.into()));
         if pending {
-            wait(stream.0.clone(), libc::POLLOUT).await?;
+            ticket = wait(stream.0.clone(), libc::POLLOUT).holding(ticket).await?;
             // a refused connection can also wake a writable poll.
             if let Some(error) = stream.0.take_error()? {
                 return Err(error);
             }
         }
-        Ok(stream)
+        Ok((stream, ticket))
     }
 
     pub fn from_std(stream: net::TcpStream) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         Ok(Self(Rc::new(stream)))
+    }
+
+    /// adapt the stream to a poll-based protocol driver without duplicating the fd.
+    pub fn into_poll(self) -> PollSocket<net::TcpStream> {
+        PollSocket::from_rc(self.0)
     }
 
     /// a recently cancelled poll can retain the old handle until its CQE.
@@ -133,21 +150,50 @@ impl TcpStream {
     }
 
     /// cancellation cannot undo an already written prefix.
-    pub async fn write_all(&self, mut buf: &[u8]) -> io::Result<()> {
+    pub async fn write_all(&self, buf: &[u8]) -> io::Result<()> {
+        self.prefix(buf, None).await.map(drop)
+    }
+
+    async fn prefix(
+        &self,
+        mut buf: &[u8],
+        mut ticket: Option<Ticket>,
+    ) -> io::Result<Option<Ticket>> {
         while !buf.is_empty() {
-            let n = self.write(buf).await?;
+            let n = match self.0.as_ref().write(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    ticket = wait(self.0.clone(), libc::POLLOUT).holding(ticket).await?;
+                    continue;
+                }
+                result => result?,
+            };
             // do not spin on a stalled nonempty write.
             if n == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
             }
             buf = &buf[n..];
         }
-        Ok(())
+        Ok(ticket)
     }
 
     /// hand off both directions to the selected data path through both FINs.
-    pub async fn relay(self, upstream: Self) -> Result<Relay> {
+    pub async fn relay(self, upstream: Self) -> io::Result<Relay> {
         relay(self.into_std()?, upstream.into_std()?).await
+    }
+}
+
+impl Ticket {
+    /// retain the credit through a cancelled upstream connect, including the
+    /// original socket poll completion. success transfers it to the caller.
+    pub async fn connect(self, address: SocketAddr) -> io::Result<(TcpStream, Self)> {
+        let (socket, ticket) = TcpStream::opening(address, Some(self)).await?;
+        Ok((socket, ticket.unwrap()))
+    }
+
+    /// keep charging this socket while replaying an already consumed prefix.
+    pub async fn write_all(self, socket: &TcpStream, bytes: &[u8]) -> io::Result<Self> {
+        Ok(socket.prefix(bytes, Some(self)).await?.unwrap())
     }
 }
 

@@ -20,7 +20,7 @@ struct transfer {
 	struct lane lanes[2];
 	__u64 completions;
 	__s32 error;
-	__u32 live, cancelling, rearm;
+	__u32 live, cancelling;
 };
 
 struct scheduler {
@@ -36,6 +36,13 @@ static __noinline int fatal(int error)
 {
 	pool.fatal = error;
 	return IOU_LOOP_STOP;
+}
+
+/* after ENOBUFS, wait for the last send to release its buffer. */
+static __always_inline int blocked(struct lane *p)
+{
+	__u64 n = p->received - p->recycled;
+	return n >= COUNT || (!p->receiving && !p->eof && n > 0);
 }
 
 static __always_inline void receive(struct io_uring_sqe *sqe, struct lane *p, __u32 group)
@@ -104,7 +111,7 @@ static __always_inline int complete(struct lane *p, __u32 op, int n,
 }
 
 static __always_inline int advance(struct io_uring_sqe *sqe, struct lane *p,
-				   __u32 group, __u32 rearm)
+				   __u32 group)
 {
 	__u32 key = (group >> 1) * 16 + (group & 1) * 4;
 
@@ -119,21 +126,11 @@ static __always_inline int advance(struct io_uring_sqe *sqe, struct lane *p,
 			.user_data = key + TX,
 		};
 		p->writing = 1;
-		/* the send retains the oldest slot. rearm only on free credits,
-		 * and only after the previous receive lost MORE. */
-		if (!p->receiving && !p->eof && p->received - p->recycled <= rearm) {
-			receive(sqe + 1, p, group);
-			return 2;
-		}
 		return 1;
 	}
-	if (p->receiving || p->done)
+	/* a fresh receive or FIN must wait until the send queue drains */
+	if (p->receiving || p->done || p->writing)
 		return 0;
-	if (p->writing) {
-		/* ENOBUFS can arrive after sends have already returned slots */
-		if (p->eof || p->received - p->recycled > rearm)
-			return 0;
-	}
 	if (!p->eof) {
 		receive(sqe, p, group);
 	} else {
@@ -180,6 +177,8 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 	struct io_uring_cqe *event = !pool.queued && *head != *tail ? &entries[*head & cq.mask] : 0;
 	int action = control_step(&pool.control, ring, sq, event, head, wait);
 
+	if (action == IOU_LOOP_STOP)
+		return stopped(&pool.control, head, tail);
 	if (action != -1)
 		return action < 0 ? fatal(action) : action;
 
@@ -215,6 +214,7 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 			return fatal(-EPROTO);
 		++*head;
 		t->completions++;
+		int payload = 0;
 		if (op >= CANCEL) {
 			/* a racing completion can have finished or already be running */
 			if (!t->cancelling || (event.res < 0 && event.res != -ENOENT &&
@@ -224,12 +224,20 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 		} else {
 			__u32 id = (op >> 2) & 1, group = slot * 2 + id;
 			struct lane *p = &t->lanes[id];
-			struct io_uring_buf_ring *br = groups + group * STRIDE;
+			__u64 offset = (__u64)group * STRIDE;
+
+			/* bound the final byte offset too. combining the slot and
+			 * direction can widen the verifier's range on uneven shards. */
+			barrier_var(offset);
+			if (offset > (cq.slots * 2 - 1) * STRIDE)
+				return fatal(-EPROTO);
+			struct io_uring_buf_ring *br = groups + offset;
 
 			op &= 3;
 			/* unrelated completions must never release a buffer */
 			if (op > FIN)
 				return fatal(-EPROTO);
+			int before = blocked(a) || blocked(b);
 			if (op == RX)
 				p->receiving = !!(event.flags & IORING_CQE_F_MORE);
 			else
@@ -243,10 +251,16 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 					cancel(sq, slot * 16);
 					submit = 4;
 				} else {
-					submit = advance(sq, p, group, t->rearm);
+					payload = op <= TX && event.res > 0;
+					submit = advance(sq, p, group);
+				}
+				if (pool.control.budget) {
+					int after = !t->error && (blocked(a) || blocked(b));
+					pool.control.probe.stalled += after - before;
 				}
 			}
 		}
+		consumed(&pool.control, payload);
 		if (!t->cancelling && !a->receiving && !a->writing &&
 		    !b->receiving && !b->writing) {
 			__u32 done = pool.completed;
@@ -258,7 +272,7 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 			pool.done[done] = slot;
 			pool.completed = ++done;
 			if (done == pool.goal)
-				return IOU_LOOP_STOP;
+				return stopped(&pool.control, head, tail);
 		}
 	}
 

@@ -13,18 +13,5 @@ libc = "0.2"
 linux-raw-sys = { version = "0.12", features = ["io_uring"] }
 socket2 = "0.6.7"
 
-[[example]]
-name = "split"
-test = true
-
-[[example]]
-name = "gateway"
-test = true
-
-[[example]]
-name = "mux"
-test = true
-
 [dev-dependencies]
-compio = { version = "=0.20.0-beta.1", features = ["net"] }
 futures = "0.3"

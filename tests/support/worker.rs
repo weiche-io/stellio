@@ -1,13 +1,13 @@
-//! exercise the same worker in unprivileged tests and the local BPF demo.
+//! exercise a single worker under mixed loopback traffic.
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpStream};
 use std::time::Duration;
 
 use stellio::time::{sleep, timeout};
-use stellio::{Runtime, Strategy, relay, spawn, tcp, yield_now};
+use stellio::{Runtime, relay, spawn, yield_now};
 
 fn pair(ip: IpAddr) -> io::Result<(TcpStream, TcpStream)> {
-    let listener = tcp::listen(0)?;
+    let listener = std::net::TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0))?;
     let peer = TcpStream::connect((ip, listener.local_addr()?.port()))?;
     let (stream, address) = listener.accept()?;
     // the dual-stack listener must only relay bytes for our loopback peer.
@@ -41,8 +41,32 @@ impl Pair {
     }
 }
 
-pub fn exercise(strategy: Strategy) -> io::Result<()> {
-    let mut worker = Runtime::with_strategy(strategy, 2)?;
+pub fn exercise() -> io::Result<()> {
+    for index in [0, 1, 3] {
+        let mut worker = Runtime::worker(2, index, 4)?;
+        worker.block_on(async {
+            let issuer = stellio::issuer();
+            let pressure = issuer.pressure();
+            eprintln!(
+                "worker {index} {:?} setup {:?}",
+                pressure.strategy,
+                issuer.setup_error()
+            );
+            // unavailable BPF drivers must report a working splice fallback.
+            let expected = match (index, pressure.fallback) {
+                (0, false) => stellio::Strategy::Multishot,
+                (1, false) => stellio::Strategy::BpfSplice,
+                _ => stellio::Strategy::Splice,
+            };
+            assert_eq!(pressure.strategy, expected);
+            assert_eq!(pressure.fallback, issuer.setup_error().is_some());
+        })?;
+        transfer(&mut worker)?;
+    }
+    Ok(())
+}
+
+fn transfer(worker: &mut Runtime) -> io::Result<()> {
     let idle = Pair::new()?;
     let mut slow = Pair::new()?;
     let cancelled = Pair::new()?;

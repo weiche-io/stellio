@@ -4,9 +4,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr};
 use std::rc::Rc;
 use std::time::Duration;
 
+use std::io::Result;
 use stellio::net::{TcpListener, TcpStream};
 use stellio::time::{sleep, timeout};
-use stellio::{Result, Runtime, Strategy, spawn};
+use stellio::{Runtime, spawn};
 
 const V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -19,8 +20,9 @@ fn addr(listener: &TcpListener, ip: IpAddr) -> io::Result<SocketAddr> {
     Ok((ip, listener.local_addr()?.port()).into())
 }
 
-pub fn exercise(strategy: Strategy) -> Result<()> {
-    let mut runtime = Runtime::with_strategy(strategy, 8)?;
+pub fn exercise() -> Result<()> {
+    // an uneven split across CPUs must work without padding to a power of two.
+    let mut runtime = Runtime::with_capacity(7)?;
     runtime.block_on(async {
         let front = listener()?;
         let back = listener()?;
@@ -85,13 +87,13 @@ pub fn exercise(strategy: Strategy) -> Result<()> {
         let report = proxy.await.unwrap()?;
         // the replayed prefix is not part of the relay counter.
         assert_eq!((report.upload, report.download), (8 << 20, 9));
-        Ok::<_, stellio::Error>(())
+        Ok::<_, io::Error>(())
     })??;
     Ok(())
 }
 
-pub fn burst(strategy: Strategy) -> Result<()> {
-    let mut runtime = Runtime::with_strategy(strategy, 4)?;
+pub fn burst() -> Result<()> {
+    let mut runtime = Runtime::with_capacity(4)?;
     runtime.block_on(async {
         let listener = listener()?;
         let address = addr(&listener, V6)?;
@@ -128,8 +130,8 @@ pub fn burst(strategy: Strategy) -> Result<()> {
 }
 
 /// a burst of cancelled accept operations must not pin the bound port.
-pub fn cancel(strategy: Strategy) -> Result<()> {
-    let mut worker = Runtime::with_strategy(strategy, 8)?;
+pub fn cancel() -> Result<()> {
+    let mut worker = Runtime::with_capacity(8)?;
     worker.block_on(async {
         let listener = Rc::new(TcpListener::bind((Ipv6Addr::LOCALHOST, 0).into())?);
         let addr = listener.local_addr()?;
@@ -167,5 +169,54 @@ pub fn cancel(strategy: Strategy) -> Result<()> {
         );
         Ok::<_, std::io::Error>(())
     })??;
+    Ok(())
+}
+
+/// keep datagram boundaries through cancellation and a dual-stack round trip.
+pub fn datagrams() -> Result<()> {
+    use stellio::net::UdpSocket;
+    let mut worker = Runtime::with_capacity(4)?;
+    worker.block_on(timeout(Duration::from_secs(3), async {
+        let address = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+        let server = UdpSocket::from_std(std::net::UdpSocket::bind(address)?)?;
+        let bound = server.local_addr()?;
+        let mut buffer = vec![0; 65535];
+        for ip in [V4, V6] {
+            let client = UdpSocket::bind((ip, 0).into())?;
+            client.connect((ip, bound.port()).into())?;
+            // a cancelled readiness wait must leave the next datagram intact.
+            assert!(
+                timeout(Duration::from_millis(2), server.recv_from(&mut buffer))
+                    .await
+                    .is_err()
+            );
+            for packet in [b"".as_slice(), b"x", &vec![0x5a; 65_507]] {
+                assert_eq!(client.send(packet).await?, packet.len());
+                let (n, source) = server.recv_from(&mut buffer).await?;
+                // preserve the peer identity, even for mapped IPv4 addresses.
+                assert_eq!(source.ip().to_canonical(), ip);
+                assert_eq!(source.port(), client.local_addr()?.port());
+                assert_eq!(&buffer[..n], packet);
+                server.send_to(&buffer[..n], source).await?;
+                assert_eq!(client.recv(&mut buffer).await?, packet.len());
+                assert_eq!(&buffer[..packet.len()], packet);
+            }
+            // truncating a message must never leak its suffix into the next one.
+            client.send(b"long").await?;
+            client.send(b"next").await?;
+            assert_eq!(server.recv_from(&mut buffer[..1]).await?.0, 1);
+            let (n, _) = server.recv_from(&mut buffer).await?;
+            assert_eq!(&buffer[..n], b"next");
+        }
+        // retire a submitted poll before another listener claims the same port.
+        assert!(
+            timeout(Duration::from_millis(2), server.recv_from(&mut buffer))
+                .await
+                .is_err()
+        );
+        server.close().await;
+        UdpSocket::bind(bound)?;
+        Ok::<_, io::Error>(())
+    }))???;
     Ok(())
 }

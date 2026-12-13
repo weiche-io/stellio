@@ -19,7 +19,7 @@ fn own(fd: i32) -> io::Result<OwnedFd> {
 
 #[derive(Default)]
 struct Queue {
-    tasks: VecDeque<Arc<Signal>>,
+    tasks: VecDeque<(Arc<Signal>, Instant)>,
     sleeping: bool,
 }
 
@@ -46,7 +46,7 @@ impl Wake for Signal {
         }
         if let Some(ready) = self.ready.upgrade() {
             let mut queue = ready.queue.lock().unwrap();
-            queue.tasks.push_back(self.clone());
+            queue.tasks.push_back((self.clone(), Instant::now()));
             if std::mem::take(&mut queue.sleeping) {
                 ready.interrupt();
             }
@@ -81,11 +81,12 @@ impl Ready {
         }
     }
 
-    pub fn pop(&self) -> Option<Arc<Signal>> {
-        let signal = self.queue.lock().unwrap().tasks.pop_front()?;
+    pub fn pop(&self) -> Option<(Arc<Signal>, Instant, usize)> {
+        let mut queue = self.queue.lock().unwrap();
+        let (signal, queued) = queue.tasks.pop_front()?;
         // acquire even a coalesced wake before the future is polled.
         signal.queued.swap(false, Ordering::AcqRel);
-        Some(signal)
+        Some((signal, queued, queue.tasks.len()))
     }
 
     fn interrupt(&self) {

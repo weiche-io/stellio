@@ -116,7 +116,7 @@ mod worker;
 
 #[test]
 fn multiplex_relay_tasks() -> io::Result<()> {
-    worker::exercise(stellio::Strategy::ALL[0])
+    worker::exercise()
 }
 
 #[test]
@@ -180,4 +180,101 @@ fn an_expired_timer_precedes_a_backlog_of_new_connections() -> io::Result<()> {
     assert_eq!(runtime.block_on(timer.unwrap())?.unwrap(), 0);
     assert_eq!(started.get(), 256);
     Ok(())
+}
+
+#[test]
+fn a_ticket_stays_charged_until_the_cancelled_slot_drains() -> io::Result<()> {
+    use stellio::net::TcpStream;
+    let mut runtime = Runtime::with_capacity(1)?;
+    let listener = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))?;
+    let address = (std::net::Ipv6Addr::LOCALHOST, listener.local_addr()?.port());
+    let _client = std::net::TcpStream::connect(address)?;
+    let _server = std::net::TcpStream::connect(address)?;
+    let owner = runtime.block_on(async {
+        let issuer = stellio::issuer();
+        let remote = issuer.clone();
+        let ticket = std::thread::spawn(move || remote.try_reserve().unwrap())
+            .join()
+            .unwrap();
+        let (done, released) = std::sync::mpsc::channel::<()>();
+        let ticket = ticket.holding(done);
+        let client = TcpStream::from_std(listener.accept()?.0)?;
+        let server = TcpStream::from_std(listener.accept()?.0)?;
+        let mut pending = Box::pin(ticket.relay(client, server));
+        // submit and let the kernel arm receives before cancelling the task.
+        assert!(futures::poll!(&mut pending).is_pending());
+        sleep(Duration::from_millis(2)).await;
+        drop(pending);
+        // the caller is gone but the worker has yet to reap the cancellation.
+        assert!(issuer.try_reserve().is_none());
+        assert_eq!(issuer.pressure().running, 1);
+        assert_eq!(released.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        timeout(Duration::from_secs(2), async {
+            while issuer.pressure().reserved != 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        // reuse must also release the application resource exactly once.
+        assert_eq!(released.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
+        assert!(issuer.try_reserve().is_some());
+        Ok::<_, io::Error>(issuer)
+    })??;
+    drop(runtime);
+    // a stale directory entry must not admit work after worker shutdown.
+    assert!(owner.try_reserve().is_none());
+    Ok(())
+}
+
+#[test]
+fn submitted_socket_polls_progress_with_a_busy_ready_queue() -> io::Result<()> {
+    let listener = stellio::net::TcpListener::bind("[::1]:0".parse().unwrap())?;
+    Runtime::with_capacity(1)?.block_on(async {
+        let mut accept = Box::pin(listener.accept());
+        // arm the socket when there is no physical relay to drive the ring.
+        assert!(futures::poll!(&mut accept).is_pending());
+        sleep(Duration::from_millis(2)).await;
+        let busy = spawn(async {
+            loop {
+                yield_now().await;
+            }
+        });
+        let _peer = std::net::TcpStream::connect(listener.local_addr()?)?;
+        // a continuously runnable task cannot postpone a ready CQE to timeout.
+        timeout(Duration::from_secs(1), accept).await??;
+        busy.abort();
+        Ok(())
+    })?
+}
+
+#[test]
+fn setup_credit_survives_a_cancelled_socket_poll() -> io::Result<()> {
+    let listener = std::net::TcpListener::bind("[::1]:0")?;
+    let peer = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let socket = listener.accept()?.0;
+    // bound the send queue so the idle peer holds the prefix write pending.
+    socket2::SockRef::from(&socket).set_send_buffer_size(4096)?;
+    socket2::SockRef::from(&peer).set_recv_buffer_size(4096)?;
+    Runtime::with_capacity(1)?.block_on(async {
+        let issuer = stellio::issuer();
+        let ticket = issuer.try_reserve().unwrap();
+        let upstream = stellio::net::TcpStream::from_std(socket)?;
+        let bytes = vec![0; 1024 * 1024];
+        let mut prefix = Box::pin(ticket.write_all(&upstream, &bytes));
+        // keep polling until the receiver window closes and a poll is submitted.
+        assert!(timeout(Duration::from_millis(20), &mut prefix).await.is_err());
+        drop(prefix);
+        drop(upstream);
+        // cancellation does not free the credit until the original poll retires.
+        assert_eq!(issuer.pressure().running, 0);
+        assert!(issuer.try_reserve().is_none());
+        timeout(Duration::from_secs(1), async {
+            while issuer.pressure().reserved != 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await?;
+        assert!(issuer.try_reserve().is_some());
+        Ok(())
+    })?
 }

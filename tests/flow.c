@@ -66,86 +66,43 @@ static int complete(int n)
 	return tagged(0, n);
 }
 
-static struct program split(void)
+static struct lane stream(void)
 {
-	return (struct program) {
-		.len = 2, .reader = 8, .writer = 9, .window = 4096,
-		.steps = {
-			{ .code = IORING_OP_SPLICE, .input = 5, .fd = 6, .limit = 7 },
-			{ .code = IORING_OP_SPLICE, .input = 5, .fd = 7, .limit = 30000 },
-		},
+	return (struct lane) {
+		.input = 5, .output = 6, .reader = 8, .writer = 9, .window = 4096,
 	};
 }
 
 int main(void)
 {
-	/* force counter wrap during a short write across two CQ slots */
-	ring.head = ring.tail = 0xfffffffe;
-	job = split();
-	assert(!start() && sq.len == 7 && sq.fd == 9);
-	/* a spurious wake must not consume an uninitialized CQE */
-	assert(!tick() && !job.completions);
-	/* the suffix cannot start until the entire prefix drains */
+	work = (struct batch){ .branches = { stream(), { .done = 1 } } };
+	/* drain short writes before refilling, then adapt to supply */
+	assert(!start() && sq.fd == 9 && sq.len == 4096);
 	assert(!complete(7) && sq.fd == 6 && sq.len == 7);
 	assert(!complete(2) && sq.fd == 6 && sq.len == 5);
 	assert(!complete(5) && sq.fd == 9 && sq.len == 4096);
-
-	/* grow on full reads and back off on a small fraction of demand */
-	assert(!complete(4096) && sq.fd == 7 && job.window == 8192);
+	assert(!complete(4096) && sq.fd == 6 && job.window == 8192);
 	assert(!complete(4096) && sq.fd == 9 && sq.len == 8192);
-	assert(!complete(123) && sq.fd == 7 && sq.len == 123 && job.window == 4096);
+	assert(!complete(123) && sq.fd == 6 && sq.len == 123 && job.window == 4096);
 	assert(!complete(123) && sq.fd == 9);
-	/* EOF counts only the bytes that reached their destination */
-	assert(complete(0) && !job.error && job.pc == 2);
-	assert(job.steps[0].result == 7 && !job.steps[0].eof);
-	assert(job.steps[1].result == 4219 && job.steps[1].eof);
+	/* EOF schedules a write shutdown only after the output pipe drains */
+	assert(!complete(0) && job.eof && !job.done && job.bytes == 4226);
+	assert(sq.opcode == IORING_OP_SHUTDOWN && sq.len == 1 && sq.fd == 6);
+	assert(complete(0) && job.done);
 
 	/* neither zero output nor a failed submission can make progress */
-	job = split();
+	job = stream();
 	assert(!start() && !complete(1) && complete(0) && job.error == -EIO);
-	job = split();
+	job = stream();
 	accepted = 0;
 	assert(start() && pool.fatal == -EIO);
 	pool.fatal = 0;
-	work = (struct batch){};
-	/* a zero budget must not submit anything */
-	job = split();
-	job.steps[0].limit = job.steps[1].limit = 0;
-	assert(start() && !job.error && !job.completions);
-
-	/* readiness, EOF and a zero-result fsync each advance one instruction */
 	accepted = 1;
-	job = split();
-	job.len = 3;
-	job.steps[0] = (struct instruction){ .code = IORING_OP_POLL_ADD, .fd = 5, .input = POLLIN };
-	job.steps[2].code = IORING_OP_FSYNC;
-	assert(!start() && sq.opcode == IORING_OP_POLL_ADD && sq.poll_events == POLLIN);
-	assert(!complete(POLLIN) && sq.opcode == IORING_OP_SPLICE);
-	assert(!complete(0) && sq.opcode == IORING_OP_FSYNC);
-	assert(complete(0) && job.steps[1].eof && job.pc == 3);
-
-	/* preserve the failing index and never issue the suffix */
-	job = split();
-	assert(!start() && complete(-EBADF) && job.error == -EBADF && !job.pc);
-
-	/* a full plan must advance through every slot, including the last */
-	job = (struct program){ .len = CAPACITY, .window = 4096 };
-	for (int i = 0; i < CAPACITY; i++)
-		job.steps[i] = (struct instruction) {
-			.code = IORING_OP_SPLICE, .input = 5, .fd = 6, .limit = 1,
-		};
-	assert(!start());
-	for (int i = 0; i < CAPACITY; i++) {
-		/* reaching a limit finishes a step without probing for EOF */
-		assert(!complete(1) && sq.fd == 6);
-		assert(complete(1) == (i == CAPACITY - 1));
-		assert(job.steps[i].result == 1 && !job.steps[i].eof);
-	}
 
 	/* both branches must start even when the first socket is idle */
-	work = (struct batch){ .branches = { split(), split() } };
-	struct program *peer = &work.branches[1];
-	peer->steps[0].fd = 12;
+	work = (struct batch){ .branches = { stream(), stream() } };
+	struct lane *peer = &work.branches[1];
+	peer->output = 12;
 	peer->reader = 10;
 	peer->writer = 11;
 	assert(!start() && job.pending && peer->pending);
@@ -155,20 +112,13 @@ int main(void)
 	assert(!tagged(1, -EAGAIN) && sq.poll_events == POLLOUT && sq.fd == 12);
 	assert(!complete(-EAGAIN) && sq.poll_events == POLLIN && sq.fd == 5);
 	assert(!tagged(1, POLLOUT) && sq.splice_fd_in == 10 && sq.len == 5);
-	assert(!tagged(1, 5) && peer->pc == 1 && job.pc == 0);
-	assert(!complete(POLLIN) && sq.splice_fd_in == 5 && sq.len == 7);
-
-	/* EOF schedules a write shutdown only after the output pipe drains */
-	work = (struct batch){ .branches = { split() } };
-	job.steps[1] = (struct instruction){ .code = IORING_OP_SHUTDOWN, .fd = 6 };
-	assert(!start() && !complete(2) && !complete(2) && !complete(0));
-	assert(sq.opcode == IORING_OP_SHUTDOWN && sq.len == 1 && sq.fd == 6);
-	assert(complete(0) && job.steps[0].result == 2 && job.steps[0].eof);
+	assert(!tagged(1, 5) && peer->bytes == 7 && job.bytes == 0);
+	assert(!complete(POLLIN) && sq.splice_fd_in == 5 && sq.len == 4096);
 
 	/* cancel and target CQEs can arrive in either order. preserve the
 	 * original error and wait for both before recycling the batch. */
 	for (int first = 0; first < 2; first++) {
-		work = (struct batch){ .branches = { split(), split() } };
+		work = (struct batch){ .branches = { stream(), stream() } };
 		assert(!start() && !tagged(1, -ECONNRESET));
 		assert(sq.opcode == IORING_OP_ASYNC_CANCEL && sq.addr == 0);
 		if (first) {
@@ -182,24 +132,21 @@ int main(void)
 	/* a failure at the highest key must not cancel slot zero. request a
 	 * two-slot drain so finishing one cannot return to the issuer early. */
 	const unsigned last = SLOTS - 1, key = last << 2;
-	work = (struct batch){ .branches = { split() } };
-	job.len = 1;
-	job.steps[0] = (struct instruction) {
-		.code = IORING_OP_POLL_ADD, .fd = 5, .input = POLLOUT,
-	};
-	pool.slots[last] = (struct batch){ .branches = { split(), split() } };
+	work = (struct batch){ .branches = { stream(), { .done = 1 } } };
+	job.eof = 1;
+	pool.slots[last] = (struct batch){ .branches = { stream(), stream() } };
 	pool.completed = 0;
 	pool.start[0] = 0;
 	pool.start[1] = last;
 	pool.goal = pool.queued = 2;
-	assert(!tick() && job.pending && sq.poll_events == POLLOUT);
+	assert(!tick() && job.pending && sq.opcode == IORING_OP_SHUTDOWN);
 	assert(!tagged(key | 1, -ECONNRESET));
 	assert(sq.opcode == IORING_OP_ASYNC_CANCEL && sq.addr == key);
 	assert(sq.user_data == (key | CANCEL));
 	assert(!tagged(key, -ECANCELED) && !tagged(key | CANCEL, 0));
 	assert(pool.completed == 1 && pool.done[0] == last && job.pending);
-	assert(complete(POLLOUT) && pool.completed == 2 && !job.error);
-	assert(pool.done[1] == 0 && job.steps[0].result == POLLOUT);
+	assert(complete(0) && pool.completed == 2 && !job.error);
+	assert(pool.done[1] == 0 && job.done);
 
 	/* a worker can enter with no relays. arm the two control polls
 	 * once and yield at the step limit without consuming a relay. */
@@ -223,4 +170,45 @@ int main(void)
 	assert(sq.fd == 43 && sq.user_data == CONTROL_TAG + 1);
 	assert(tagged(CONTROL_TAG, POLLIN) == IOU_LOOP_STOP);
 	assert(!pool.completed && !pool.fatal && pool.control.armed == 2);
+
+	/* a budget exit with only an interrupt queued cannot create data work */
+	pool = (struct scheduler) {
+		.goal = 1, .control = { .armed = 3, .budget = 1 },
+	};
+	job = stream();
+	work.branches[1].done = 1;
+	job.pending = 1;
+	ring.head = ring.tail = 0xffffffff;
+	assert(tagged(CONTROL_TAG, POLLIN) == IOU_LOOP_STOP);
+	assert(pool.control.probe.left == 1 && !pool.control.probe.data);
+	pool.control.budget = 16;
+	pool.control.probe.prev = pool.control.probe.left;
+	pool.control.probe.taken = 0;
+	assert(tick() && pool.control.probe.taken == 1 && !pool.control.probe.left);
+	/* positive poll bits on the splice tag are not bytes transferred */
+	pool.control.armed = 3;
+	job.polling = 1;
+	pool.control.probe.prev = 1;
+	pool.control.probe.taken = 0;
+	assert(!complete(POLLIN) && !job.polling);
+	assert(!pool.control.probe.data && pool.control.probe.taken == 1);
+	/* leave one positive read queued and consume a fresh write behind it */
+	pool.control.budget = 1;
+	assert(complete(7) && pool.control.probe.left == 1);
+	pool.control.probe.prev = pool.control.probe.left;
+	pool.control.probe.taken = 0;
+	pool.control.budget = 8;
+	assert(!tick() && pool.control.probe.data == 1 && pool.control.probe.carried == 1);
+	assert(!complete(7) && pool.control.probe.data == 2 && pool.control.probe.carried == 1);
+
+	/* the same splice tag alternates between data and write readiness. */
+	pool = (struct scheduler){ .control = { .armed = 3, .budget = 64 } };
+	job = stream();
+	work.branches[1].done = 1;
+	assert(!start() && !complete(7));
+	assert(!complete(-EAGAIN) && pool.control.probe.stalled == 1);
+	assert(!complete(POLLOUT) && !pool.control.probe.stalled);
+	assert(!complete(-EAGAIN) && pool.control.probe.stalled == 1);
+	assert(complete(-ECANCELED) && !pool.control.probe.stalled);
+	assert(pool.control.probe.data == 1 && job.error == -ECANCELED);
 }

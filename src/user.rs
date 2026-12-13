@@ -2,10 +2,10 @@
 
 use std::io;
 
-use io_uring::opcode::{AsyncCancel, Fsync, PollAdd, Shutdown, Splice};
+use io_uring::opcode::{AsyncCancel, PollAdd, Shutdown, Splice};
 use io_uring::{IoUring, squeue::Entry, types::Fd};
 
-use super::plan::{Batch, Program};
+use super::splice::{Batch, Lane};
 use super::{CONTROL_TAG, Control, MAX_RELAYS, POLL_CANCEL, Scheduler};
 
 pub struct User {
@@ -64,48 +64,35 @@ impl User {
     }
 }
 
-impl Program {
+impl Lane {
     fn next(&mut self) -> Option<Entry> {
-        while self.pc < self.len && self.pending == 0 {
-            let op = &self.steps[self.pc as usize];
-            let fd = Fd(op.fd);
-            let entry = match op.code as u8 {
-                PollAdd::CODE => PollAdd::new(fd, op.input as u32).build(),
-                Fsync::CODE => Fsync::new(fd).build(),
-                Shutdown::CODE => Shutdown::new(fd, libc::SHUT_WR).build(),
-                Splice::CODE => {
-                    if op.result == op.limit {
-                        self.pc += 1;
-                        continue;
-                    }
-                    if self.polling != 0 {
-                        if self.buffered != 0 {
-                            PollAdd::new(fd, libc::POLLOUT as u32).build()
-                        } else {
-                            PollAdd::new(Fd(op.input), libc::POLLIN as u32).build()
-                        }
-                    } else if self.buffered != 0 {
-                        Splice::new(Fd(self.reader), -1, fd, -1, self.buffered).build()
-                    } else {
-                        let len = (op.limit - op.result).min(self.window.into()) as u32;
-                        Splice::new(Fd(op.input), -1, Fd(self.writer), -1, len).build()
-                    }
-                }
-                _ => unreachable!("unknown plan instruction"),
-            };
-            self.pending = 1;
-            return Some(entry);
+        // wait for the outstanding CQE and never repeat a completed FIN.
+        if self.pending != 0 || self.done != 0 {
+            return None;
         }
-        None
+        self.pending = 1;
+        let output = Fd(self.output);
+        let input = Fd(self.input);
+        Some(if self.eof != 0 {
+            Shutdown::new(output, libc::SHUT_WR).build()
+        } else if self.polling != 0 {
+            if self.buffered != 0 {
+                PollAdd::new(output, libc::POLLOUT as u32).build()
+            } else {
+                PollAdd::new(input, libc::POLLIN as u32).build()
+            }
+        } else if self.buffered != 0 {
+            Splice::new(Fd(self.reader), -1, output, -1, self.buffered).build()
+        } else {
+            Splice::new(input, -1, Fd(self.writer), -1, self.window).build()
+        })
     }
 
     fn complete(&mut self, result: i32) {
         self.completions += 1;
-        let op = &mut self.steps[self.pc as usize];
         // a nonblocking splice can stall on either socket. keep buffered
         // bytes and resume the same splice after a one-shot readiness wait.
-        if result == -libc::EAGAIN && op.code == Splice::CODE as u32 && self.polling == 0
-        {
+        if result == -libc::EAGAIN && self.eof == 0 && self.polling == 0 {
             self.polling = 1;
             if self.buffered == 0 {
                 self.read_waits += 1;
@@ -116,9 +103,8 @@ impl Program {
             self.error = result;
         } else if self.polling != 0 {
             self.polling = 0;
-        } else if op.code != Splice::CODE as u32 {
-            op.result = result as u64;
-            self.pc += 1;
+        } else if self.eof != 0 {
+            self.done = 1;
         } else if self.buffered != 0 {
             // zero output with data pending would spin forever.
             if result == 0 {
@@ -126,19 +112,15 @@ impl Program {
                 return;
             }
             self.buffered -= result as u32;
-            op.result += result as u64;
+            self.bytes += result as u64;
         } else if result == 0 {
-            op.eof = 1;
-            self.pc += 1;
+            self.eof = 1;
         } else {
             let n = result as u32;
-            let demand = (op.limit - op.result).min(self.window.into()) as u32;
             if n == self.window && self.window < 65536 {
                 self.window *= 2;
-                self.grows += 1;
-            } else if n < demand / 2 && self.window > 4096 {
+            } else if n < self.window / 2 && self.window > 4096 {
                 self.window /= 2;
-                self.shrinks += 1;
             }
             self.buffered = n;
         }
@@ -148,13 +130,13 @@ impl Program {
 const CANCEL: u64 = 2;
 
 impl Scheduler for User {
+    fn progress(&mut self, id: usize) -> super::RelayProgress {
+        self.slots[id].progress()
+    }
+
     fn schedule(&mut self, id: usize, batch: Batch) {
         self.slots[id] = batch;
         self.ready.push(id);
-    }
-
-    fn wait(&mut self, count: usize) -> io::Result<u64> {
-        self.drive_until(count, &mut Control::default())
     }
 
     fn turn(&mut self, control: &mut Control) -> io::Result<(u64, bool)> {
@@ -176,7 +158,8 @@ impl Scheduler for User {
             };
             Self::queue(&mut self.ring, op, tag)?;
         }
-        let enters = self.drive_until(1, control)?;
+        let enters = self.drive(control)?;
+        control.probe.left = self.ring.completion().len() as u32;
         Ok((enters, !self.done.is_empty()))
     }
 
@@ -187,14 +170,13 @@ impl Scheduler for User {
 }
 
 impl User {
-    fn drive_until(&mut self, count: usize, control: &mut Control) -> io::Result<u64> {
+    fn drive(&mut self, control: &mut Control) -> io::Result<u64> {
         let mut enters = 0;
         while let Some(id) = self.ready.pop() {
             self.advance(id)?;
         }
-        while self.done.len() < count {
-            // batch callers leave the budget disabled. runtime callers
-            // must return to local tasks even under continuous completions.
+        while self.done.is_empty() {
+            // return to local tasks even under continuous completions.
             if control.budget != 0 {
                 control.budget -= 1;
                 if control.budget == 0 {
@@ -203,6 +185,10 @@ impl User {
             }
             let next = self.ring.completion().next();
             if let Some(cqe) = next {
+                // control, cancellation and readiness entries occupy FIFO positions too.
+                if cqe.user_data() >= CONTROL_TAG {
+                    control.probe.consume(false);
+                }
                 // readiness and its cancellation have their own tag range.
                 if cqe.user_data() >= POLL_CANCEL {
                     control.completed = cqe.user_data();
@@ -220,16 +206,28 @@ impl User {
                 let id = (cqe.user_data() >> 2) as usize;
                 let lane = cqe.user_data() & 3;
                 let batch = &mut self.slots[id];
+                let mut payload = false;
+                let before = control.budget != 0 && batch.blocked();
                 if lane == CANCEL {
                     batch.cancel = 2;
                 } else {
                     // drain a cancelled peer without obscuring the first error.
                     let failed = batch.failed().is_some();
                     let branch = &mut batch.branches[lane as usize];
+                    payload = !failed
+                        && cqe.result() > 0
+                        && branch.polling == 0
+                        && branch.eof == 0;
                     branch.pending = 0;
                     if !failed {
                         branch.complete(cqe.result());
                     }
+                }
+                if control.budget != 0 {
+                    control.probe.consume(payload);
+                    control.probe.stalled = control.probe.stalled
+                        + u32::from(batch.blocked())
+                        - u32::from(before);
                 }
                 self.advance(id)?;
                 continue;

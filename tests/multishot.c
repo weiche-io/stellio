@@ -110,22 +110,6 @@ int main(void)
 	assert(!post(TX, 4, 0) && up.shots == 3 && tail0 == 1);
 
 	start();
-	relay.rearm = COUNT / 2;
-	for (int i = 0; i < COUNT; i++)
-		assert(!post(RX, i + 1, MORE | BID(i)));
-	assert(!post(RX, -ENOBUFS, 0));
-	for (int i = 0; i < COUNT / 2; i++) {
-		/* resume as soon as half the descriptors are free */
-		assert(!post(TX, i + 1, 0));
-		assert(submitted == (i + 1 == COUNT / 2 ? 2 : 1));
-	}
-	assert(sq[0].opcode == IORING_OP_SEND && sq[1].opcode == IORING_OP_RECV);
-	/* new data must queue behind the outstanding send with no second rearm */
-	assert(!post(RX, 10, MORE | BID(0)) && !submitted);
-	assert(!post(TX, COUNT / 2 + 1, 0) && submitted == 1);
-	assert(sq[0].len == COUNT / 2 + 2 && up.shots == 2);
-
-	start();
 	/* a failed send must not release its buffer or hide the first error */
 	assert(!post(RX, 10, MORE | BID(0)));
 	assert(!post(TX, -EPIPE, 0) && sq[0].opcode == IORING_OP_ASYNC_CANCEL);
@@ -170,4 +154,42 @@ int main(void)
 	assert(!post(RX, 0, 0) && !post(FIN, 0, 0));
 	assert(!post(4 + RX, 0, 0) && post(4 + FIN, 0, 0));
 	assert(pool.completed == 2 && pool.done[1] == 0 && !relay.error);
+
+	/* the saved prefix wraps the CQ cursor. a poll completion consumes
+	 * the first position and only the following RX carries payload. */
+	start();
+	pool.control = (struct control){ .armed = 3, .budget = 1 };
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
+		.user_data = POLL_CANCEL + 1, .res = POLLIN,
+	};
+	assert(post(RX, 6, MORE | BID(0)) && pool.control.probe.left == 2);
+	pool.control.probe.prev = pool.control.probe.left;
+	pool.control.probe.taken = 0;
+	pool.control.budget = 8;
+	assert(tick() && pool.control.probe.left == 1 && !pool.control.probe.data);
+	pool.control.probe.prev = pool.control.probe.left;
+	pool.control.probe.taken = 0;
+	assert(!tick() && pool.control.probe.data == 1 && pool.control.probe.carried == 1);
+	assert(!post(TX, 6, 0) && pool.control.probe.data == 2 && pool.control.probe.carried == 1);
+	/* a terminal receive without payload must not inflate the data count */
+	assert(!post(RX, 0, 0) && pool.control.probe.data == 2);
+
+	/* one relay owns two groups. simultaneous stalls cost only one slot. */
+	start();
+	pool.control = (struct control){ .armed = 3, .budget = 100 };
+	for (int i = 0; i < COUNT; i++) {
+		assert(!post(RX, 1, MORE | BID(i)));
+		assert(!post(4 + RX, 1, MORE | BID(i)));
+	}
+	assert(pool.control.probe.stalled == 1);
+	assert(!post(RX, -ENOBUFS, 0) && !post(4 + RX, -ENOBUFS, 0));
+	assert(!post(TX, 1, 0) && !post(4 + TX, 1, 0));
+	/* drained rearm keeps both sides blocked until the queues empty. */
+	assert(pool.control.probe.stalled == 1);
+	assert(!post(TX, -EPIPE, 0) && !pool.control.probe.stalled);
+	assert(!post(4 + TX, -ECANCELED, 0) && !pool.control.probe.stalled);
+	for (int i = 0; i < 3; i++)
+		assert(!post(CANCEL + i, -ENOENT, 0));
+	assert(post(CANCEL + 3, 0, 0) && !pool.control.probe.stalled);
+	assert(pool.control.probe.data == 2 * COUNT + 2);
 }
