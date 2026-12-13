@@ -1,0 +1,25 @@
+[package]
+name = "stellio"
+version = "0.1.0"
+edition = "2024"
+description = "a Linux io_uring runtime with BPF continuations"
+publish = false
+
+[dependencies]
+io-uring = "0.7.16"
+libbpf-sys = { version = "2", default-features = false }
+libc = "0.2"
+linux-raw-sys = { version = "0.12", features = ["io_uring"] }
+socket2 = "0.6.7"
+
+[[example]]
+name = "split"
+test = true
+
+[[example]]
+name = "gateway"
+test = true
+
+[[example]]
+name = "mux"
+test = true
