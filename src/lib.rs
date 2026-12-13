@@ -1,4 +1,32 @@
-//! submit a sequence of borrowed I/O operations to either io_uring driver.
+//! run local Rust futures and full-duplex TCP relays on a Linux io_uring worker.
+//!
+//! [Runtime] owns one ring. [spawn] schedules local tasks, [time] supplies
+//! deadlines, and [net] provides nonblocking sockets. after protocol setup,
+//! [net::TcpStream::relay] hands both directions to the selected driver.
+//!
+//! ```no_run
+//! use stellio::{Runtime, net::{TcpListener, TcpStream}, time::timeout};
+//! use std::time::Duration;
+//! # fn serve_once() -> stellio::Result<()> {
+//! let listener = TcpListener::bind("[::]:8080".parse().unwrap())?;
+//! let upstream = "[::1]:9000".parse().unwrap();
+//! Runtime::new()?.block_on(async {
+//!     let (client, _) = listener.accept().await?;
+//!     let server = timeout(Duration::from_secs(2), TcpStream::connect(upstream)).await??;
+//!     client.relay(server).await
+//! })??;
+//! # Ok(()) }
+//! ```
+//!
+//! [Runtime::new] uses unprivileged splice. [Runtime::with_strategy] can
+//! select BPF splice or multishot receive with provided buffers. use [Pool]
+//! for explicit admission and synchronous reaping, or [adaptive::AdaptivePool]
+//! to compare strategies and learn from whole batches.
+//!
+//! ## ordered plans
+//!
+//! [Backend::run] drives one root with borrowed descriptors. each plan
+//! occupies its issuer through completion. use [Runtime] for concurrent tasks.
 //!
 //! ```no_run
 //! use stellio::{Backend, Op};
@@ -34,25 +62,26 @@
 #[cfg(not(target_os = "linux"))]
 compile_error!("stellio requires linux io_uring");
 
+pub mod adaptive;
 mod bpf;
+mod multishot;
+pub mod net;
 mod plan;
 mod pool;
+mod runtime;
+mod submit;
 pub mod tcp;
 mod user;
 
-use std::cell::RefCell;
-use std::future::poll_fn;
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::fd::AsRawFd;
-use std::pin::pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
-use std::{fmt, io, thread};
+use std::net::TcpStream;
+use std::{fmt, io};
 
-use self::plan::{Batch, Program};
+pub use self::multishot::BufferStats;
+use self::plan::{Batch, Pipes};
 pub use self::plan::{CAPACITY, Op, Outcome, Report};
-
-pub use self::pool::{Gateway, Pool};
+pub use self::pool::{Gateway, Pool, Rearm, Strategy, Window};
+pub use self::runtime::{Runtime, Task, relay, spawn, time, yield_now};
+pub use self::submit::Io;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -89,7 +118,7 @@ impl std::error::Error for Error {
 }
 
 /// where to consume completions and submit successors. both use io_uring.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     User,
     Bpf,
@@ -98,9 +127,34 @@ pub enum Backend {
 /// maximum number of simultaneous duplex plans on one ring.
 pub const MAX_RELAYS: usize = 1024;
 
+// shared with loop.h. poll tags must be distinct from every relay tag.
+const CONTROL_TAG: u64 = 65536;
+const POLL_CANCEL: u64 = CONTROL_TAG + 2;
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Interest {
+    tag: u64,
+    fd: i32,
+    mask: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Control {
+    fd: [i32; 2],
+    armed: u32,
+    budget: u32,
+    polls: [Interest; 16],
+    count: u32,
+    result: i32,
+    completed: u64,
+}
+
 // only the issuer allocates slots. a slot can be reused after pop, when
 // both its branches and any outstanding cancellation have been reaped.
 trait Scheduler {
+    fn turn(&mut self, control: &mut Control) -> io::Result<(u64, bool)>;
     fn schedule(&mut self, id: usize, batch: Batch);
     fn wait(&mut self, count: usize) -> io::Result<u64>;
     fn pop(&mut self) -> (usize, Batch);
@@ -114,79 +168,12 @@ trait Scheduler {
 }
 
 impl Backend {
-    /// run a local async root. BPF attachment errors propagate to the caller.
-    pub fn run<T>(self, root: impl AsyncFnOnce(&mut Io<'_>) -> Result<T>) -> Result<T> {
-        match self {
-            Self::User => run(user::User::new()?, root),
-            Self::Bpf => run(bpf::Bpf::new()?, root),
-        }
+    fn scheduler(self) -> io::Result<Box<dyn Scheduler>> {
+        Ok(match self {
+            Self::User => Box::new(user::User::new()?),
+            Self::Bpf => Box::new(bpf::Bpf::new()?),
+        })
     }
-}
-
-fn run<T>(
-    mut driver: impl Scheduler,
-    root: impl AsyncFnOnce(&mut Io<'_>) -> Result<T>,
-) -> Result<T> {
-    let mut setup = tcp::Setup::default();
-    let slot = RefCell::new(Slot::default());
-    let mut io = Io { slot: &slot };
-    let mut task = pin!(root(&mut io));
-    let waker = Waker::from(Arc::new(Issuer(thread::current())));
-    let mut cx = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(output) = task.as_mut().poll(&mut cx) {
-            return output;
-        }
-        let waiter = slot.borrow_mut().queued.take();
-        if let Some(waiter) = waiter {
-            let mut request = slot.borrow_mut();
-            request.done = Some(if let Some(open) = request.open.take() {
-                request.socket = Some(setup.open(open));
-                0
-            } else {
-                driver.drive(&mut request.batch)?
-            });
-            drop(request);
-            waiter.wake();
-        } else {
-            // an unrelated future may need a wake before it polls us again.
-            thread::park();
-        }
-    }
-}
-
-struct Issuer(thread::Thread);
-
-impl Wake for Issuer {
-    fn wake(self: Arc<Self>) {
-        self.0.unpark();
-    }
-}
-
-#[derive(Default)]
-struct Slot {
-    batch: Batch,
-    open: Option<tcp::Open>,
-    socket: Option<io::Result<TcpStream>>,
-    queued: Option<Waker>,
-    done: Option<u64>,
-}
-
-struct Request<'a>(&'a RefCell<Slot>);
-
-impl Drop for Request<'_> {
-    fn drop(&mut self) {
-        // cancel a queued submission before its descriptors can be reused.
-        let mut slot = self.0.borrow_mut();
-        slot.queued = None;
-        slot.open = None;
-        slot.socket = None;
-    }
-}
-
-/// a single mutable issuer makes overlapping submissions impossible.
-pub struct Io<'a> {
-    slot: &'a RefCell<Slot>,
 }
 
 /// counts for the transfer phase of one full-duplex TCP connection.
@@ -199,79 +186,8 @@ pub struct Relay {
     pub completions: u64,
     pub read_waits: u32,
     pub write_waits: u32,
-}
-
-impl Io<'_> {
-    /// accept a nonblocking TCP stream on the setup ring.
-    pub async fn accept(&mut self, listener: &TcpListener) -> Result<TcpStream> {
-        self.open(tcp::Open::Accept(listener.try_clone()?)).await
-    }
-
-    /// connect to a numeric socket address and return a nonblocking stream.
-    pub async fn connect(&mut self, remote: SocketAddr) -> Result<TcpStream> {
-        self.open(tcp::Open::Connect(remote)).await
-    }
-
-    async fn open(&mut self, open: tcp::Open) -> Result<TcpStream> {
-        let _request = Request(self.slot);
-        self.slot.borrow_mut().open = Some(open);
-        self.dispatch().await;
-        let result = self.slot.borrow_mut().socket.take().unwrap();
-        Ok(result?)
-    }
-
-    /// forward both ways until both streams end. each EOF shuts down the
-    /// opposite write half after all buffered bytes in that direction drain.
-    pub async fn relay(
-        &mut self,
-        client: &TcpStream,
-        upstream: &TcpStream,
-    ) -> Result<Relay> {
-        let [up, down] = relay_ops(client, upstream);
-        let (up, down) = self.join(up, down).await?;
-        Ok(Relay::from_reports(up, down))
-    }
-
-    /// execute up to [CAPACITY] operations in order.
-    pub async fn submit<const N: usize>(
-        &mut self,
-        ops: [Op<'_>; N],
-    ) -> Result<Report<N>> {
-        Ok(self.join(ops, []).await?.0)
-    }
-
-    /// run two ordered branches concurrently. a failure stops both and
-    /// reports the failing branch (0 or 1) and instruction. completed I/O
-    /// is not rolled back. both reports share the same enter count.
-    pub async fn join<const A: usize, const B: usize>(
-        &mut self,
-        first: [Op<'_>; A],
-        second: [Op<'_>; B],
-    ) -> Result<(Report<A>, Report<B>)> {
-        let mut batch = Batch::compile(&first, &second);
-        let _pipes = batch.pipes()?;
-        // declare the cancellation guard last so it runs before pipe close.
-        let _request = Request(self.slot);
-        self.slot.borrow_mut().batch = batch;
-        let enters = self.dispatch().await;
-        let slot = self.slot.borrow();
-        slot.batch.check()?;
-        let [first, second] = &slot.batch.branches;
-        Ok((first.report(enters), second.report(enters)))
-    }
-
-    async fn dispatch(&mut self) -> u64 {
-        self.slot.borrow_mut().done = None;
-        poll_fn(|cx| {
-            let mut slot = self.slot.borrow_mut();
-            if let Some(enters) = slot.done {
-                return Poll::Ready(enters);
-            }
-            slot.queued = Some(cx.waker().clone());
-            Poll::Pending
-        })
-        .await
-    }
+    /// upload and download stats for the BPF multishot path.
+    pub multishot: Option<[BufferStats; 2]>,
 }
 
 fn relay_ops<'a>(client: &'a TcpStream, upstream: &'a TcpStream) -> [[Op<'a>; 2]; 2] {
@@ -296,45 +212,7 @@ impl Relay {
             completions: up.completions + down.completions,
             read_waits: up.read_waits + down.read_waits,
             write_waits: up.write_waits + down.write_waits,
+            multishot: None,
         }
-    }
-}
-
-type Pipes = [Option<(io::PipeReader, io::PipeWriter)>; 2];
-
-impl Batch {
-    fn compile<const A: usize, const B: usize>(
-        first: &[Op<'_>; A],
-        second: &[Op<'_>; B],
-    ) -> Self {
-        Self {
-            branches: [Program::compile(first), Program::compile(second)],
-            ..Self::default()
-        }
-    }
-
-    fn pipes(&mut self) -> io::Result<Pipes> {
-        let mut pipes = [None, None];
-        for (program, pipe) in self.branches.iter_mut().zip(&mut pipes) {
-            if program.needs_pipe() {
-                let (reader, writer) = io::pipe()?;
-                program.reader = reader.as_raw_fd();
-                program.writer = writer.as_raw_fd();
-                *pipe = Some((reader, writer));
-            }
-        }
-        Ok(pipes)
-    }
-
-    fn check(&self) -> Result<()> {
-        // preserve the original CQE failure even if a sibling was cancelled.
-        if let Some((branch, job)) = self.failed() {
-            return Err(Error {
-                branch: Some(branch),
-                operation: Some(job.pc as usize),
-                source: io::Error::from_raw_os_error(-job.error),
-            });
-        }
-        Ok(())
     }
 }

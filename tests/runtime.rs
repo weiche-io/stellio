@@ -1,0 +1,183 @@
+use std::cell::{Cell, RefCell};
+use std::future::{pending, poll_fn};
+use std::io;
+use std::rc::Rc;
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use stellio::time::{sleep, sleep_until, timeout};
+use stellio::{Runtime, spawn, yield_now};
+
+#[test]
+fn local_tasks_and_borrowed_roots() -> io::Result<()> {
+    let mut runtime = Runtime::new()?;
+    let value = Rc::new(Cell::new(0));
+    let mut borrowed = 0;
+    runtime.block_on(async {
+        let local = value.clone();
+        let child = spawn(async move {
+            let inner = spawn(async { 21 });
+            local.set(inner.await.unwrap() * 2);
+        });
+        child.await.unwrap();
+        borrowed = value.get();
+        let local = value.clone();
+        spawn(async move { local.set(9) }).detach();
+    })?;
+    // detached work remains on the same worker across root boundaries.
+    runtime.block_on(yield_now())?;
+    assert_eq!((borrowed, value.get()), (42, 9));
+    Ok(())
+}
+
+#[test]
+fn deadlines_and_cancellation() -> io::Result<()> {
+    let mut runtime = Runtime::new()?;
+    runtime.block_on(async {
+        let start = Instant::now();
+        let due = start + Duration::from_millis(8);
+        let a = spawn(sleep_until(due));
+        let b = spawn(sleep_until(due));
+        let never = spawn(pending::<()>());
+        let stale = spawn(sleep(Duration::from_secs(60)));
+        yield_now().await;
+        never.abort();
+        stale.abort();
+        // cancellation must wake tasks with neither an I/O event nor a deadline.
+        assert!(never.await.is_err() && stale.await.is_err());
+        let err = timeout(Duration::from_millis(1), pending::<()>()).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        // equal deadlines must wake both tasks, never before the requested time.
+        a.await.unwrap();
+        b.await.unwrap();
+        assert!(Instant::now() >= due);
+        // a cooperative busy loop cannot starve the timer queue.
+        timeout(Duration::from_millis(2), async {
+            loop {
+                yield_now().await;
+            }
+        })
+        .await
+        .unwrap_err();
+    })
+}
+
+#[test]
+fn retired_wakers_cannot_reschedule_a_later_root() -> io::Result<()> {
+    let mut runtime = Runtime::new()?;
+    let waker = runtime.block_on(poll_fn(|cx| Poll::Ready(cx.waker().clone())))?;
+    let calls = Cell::new(0);
+    let (send, recv) = futures_channel::oneshot::channel();
+    let (start, started) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        started.recv().unwrap();
+        waker.wake();
+        std::thread::sleep(Duration::from_millis(5));
+        send.send(42).unwrap();
+    });
+    let mut recv = std::pin::pin!(recv);
+    let n = runtime.block_on(poll_fn(|cx| {
+        calls.set(calls.get() + 1);
+        let result = recv.as_mut().poll(cx);
+        // start the sender only once the new root has registered its own waker.
+        if calls.get() == 1 {
+            start.send(()).unwrap();
+        }
+        result
+    }))?;
+    thread.join().unwrap();
+    // the retired root's signal must not poll the current root spuriously.
+    assert_eq!((n.unwrap(), calls.get()), (42, 2));
+    Ok(())
+}
+
+#[test]
+fn a_dropped_task_releases_its_local_state() -> io::Result<()> {
+    let mut runtime = Runtime::new()?;
+    let state = Rc::new(RefCell::new(0));
+    runtime.block_on(async {
+        let local = state.clone();
+        let task = spawn(async move {
+            *local.borrow_mut() = 1;
+            pending::<()>().await;
+            drop(local);
+        });
+        yield_now().await;
+        drop(task);
+        yield_now().await;
+        // an aborted pending future must release its non-Send captures.
+        assert_eq!(*state.borrow(), 1);
+        assert_eq!(Rc::strong_count(&state), 1);
+    })
+}
+
+#[path = "support/worker.rs"]
+mod worker;
+
+#[test]
+fn multiplex_relay_tasks() -> io::Result<()> {
+    worker::exercise(stellio::Strategy::ALL[0])
+}
+
+#[test]
+fn timer_bursts_and_fifo_progress() -> io::Result<()> {
+    let mut worker = Runtime::new()?;
+    worker.block_on(async {
+        let at = Instant::now() + Duration::from_millis(5);
+        let jobs: Vec<_> = (0..128).map(|_| spawn(sleep_until(at))).collect();
+        let busy = spawn(async {
+            loop {
+                yield_now().await;
+            }
+        });
+        // more simultaneous expirations than the task budget must all run.
+        for job in jobs {
+            job.await.unwrap();
+        }
+        busy.abort();
+        assert!(busy.await.is_err());
+    })
+}
+
+#[test]
+fn abort_on_worker_drop_and_reject_nested_entry() -> io::Result<()> {
+    let mut worker = Runtime::new()?;
+    let mut second = Runtime::new()?;
+    let mut job = None;
+    worker.block_on(async {
+        // a nested wait would block the issuer that owns the outer task.
+        assert!(second.block_on(async {}).is_err());
+        job = Some(spawn(pending::<()>()));
+        yield_now().await;
+    })?;
+    drop(worker);
+    // the join must resolve even when its original issuer no longer exists.
+    assert!(second.block_on(job.unwrap())?.is_err());
+    Ok(())
+}
+
+#[test]
+fn an_expired_timer_precedes_a_backlog_of_new_connections() -> io::Result<()> {
+    let mut runtime = Runtime::new()?;
+    let started = Rc::new(Cell::new(0));
+    let at = Instant::now() + Duration::from_millis(5);
+    let mut timer = None;
+    runtime.block_on(async {
+        let seen = started.clone();
+        timer = Some(spawn(async move {
+            sleep_until(at).await;
+            seen.get()
+        }));
+        yield_now().await;
+        for _ in 0..256 {
+            let started = started.clone();
+            spawn(async move { started.set(started.get() + 1) }).detach();
+        }
+    })?;
+    // let the timer expire while the issuer is stopped. on resumption
+    // it should bypass all fresh tasks, which must also finish in order.
+    std::thread::sleep(at.saturating_duration_since(Instant::now()));
+    assert_eq!(runtime.block_on(timer.unwrap())?.unwrap(), 0);
+    assert_eq!(started.get(), 256);
+    Ok(())
+}

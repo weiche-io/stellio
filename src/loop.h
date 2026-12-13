@@ -1,0 +1,121 @@
+#include <linux/errno.h>
+#include <linux/io_uring.h>
+#include <linux/poll.h>
+#include <bpf/bpf_helpers.h>
+#include <bpf/bpf_tracing.h>
+
+char LICENSE[] SEC("license") = "Dual BSD/GPL";
+
+/* the sleepable io_uring struct_ops ABI in linux 7.3 */
+struct iou_ctx {};
+struct iou_loop_params { __u32 cq_wait_idx; };
+struct io_uring_bpf_ops {
+	int (*loop_step)(struct iou_ctx *, struct iou_loop_params *);
+	__u32 ring_fd;
+};
+enum { IOU_REGION_MEM = 0, IOU_REGION_CQ = 1, IOU_REGION_SQ = 2 };
+enum { IOU_LOOP_CONTINUE, IOU_LOOP_STOP };
+
+extern __u8 *bpf_io_uring_get_region(struct iou_ctx *, __u32, unsigned long) __ksym;
+extern int bpf_io_uring_submit_sqes(struct iou_ctx *, __u32) __ksym;
+
+/* filled from io_uring_setup before verification */
+const volatile struct layout {
+	__u32 head, tail, cqes, mask, slots;
+} cq;
+
+/* two one-shot polls let Rust interrupt either relay loop. tags are
+ * outside both slot layouts. a zero budget preserves batch operation. */
+#define CONTROL_TAG 65536
+#define POLL_CANCEL (CONTROL_TAG + 2)
+#define POLL_BATCH 16
+struct interest {
+	__u64 tag;
+	__s32 fd;
+	__u32 mask;
+};
+
+struct control {
+	__s32 fd[2];
+	__u32 armed, budget;
+	struct interest polls[POLL_BATCH];
+	__u32 count;
+	__s32 result;
+	__u64 completed;
+};
+
+/* return -1 to continue the ordinary relay step, or a loop action.
+ * the caller handles negative submission and poll errors below -1. */
+static __always_inline int control_step(struct control *c, struct iou_ctx *ring,
+				       struct io_uring_sqe *sq, struct io_uring_cqe *event,
+				       __u32 *head, struct iou_loop_params *wait)
+{
+	if (!c->budget)
+		return -1;
+	if (!--c->budget)
+		return IOU_LOOP_STOP;
+
+	/* never submit a poll twice across an interrupted enter */
+	if (c->armed != 3) {
+		__u32 i = c->armed & 1;
+		*sq = (struct io_uring_sqe) {
+			.opcode = IORING_OP_POLL_ADD,
+			.fd = c->fd[i],
+			.poll_events = POLLIN,
+			.user_data = CONTROL_TAG + i,
+		};
+		int n = bpf_io_uring_submit_sqes(ring, 1);
+
+		if (n != 1)
+			return -EIO;
+		c->armed |= 1U << i;
+		wait->cq_wait_idx = *head;
+		return IOU_LOOP_CONTINUE;
+	}
+	/* socket waits share the issuer. a dropped wait cancels by its
+	 * unique tag and keeps the descriptor alive through the poll CQE. */
+	__u32 count = c->count;
+	if (count) {
+		/* count comes from a writable map. bound the array access. */
+		if (count > POLL_BATCH)
+			return -EOVERFLOW;
+		struct interest *p = &c->polls[--count];
+
+		if (p->fd < 0) {
+			*sq = (struct io_uring_sqe) {
+				.opcode = IORING_OP_ASYNC_CANCEL,
+				.fd = -1,
+				.addr = p->tag,
+				.user_data = POLL_CANCEL,
+			};
+		} else {
+			*sq = (struct io_uring_sqe) {
+				.opcode = IORING_OP_POLL_ADD,
+				.fd = p->fd,
+				.poll_events = p->mask,
+				.user_data = p->tag,
+			};
+		}
+		/* an unsubmitted poll would leave the owning task asleep */
+		if (bpf_io_uring_submit_sqes(ring, 1) != 1)
+			return -EIO;
+		c->count = count;
+		wait->cq_wait_idx = *head;
+		return IOU_LOOP_CONTINUE;
+	}
+	if (event && event->user_data >= POLL_CANCEL) {
+		c->completed = event->user_data;
+		c->result = event->res;
+		++*head;
+		return IOU_LOOP_STOP;
+	}
+	if (event && (event->user_data == CONTROL_TAG ||
+		      event->user_data == CONTROL_TAG + 1)) {
+		if (event->res < 0)
+			return -EIO;
+		c->armed &= ~(1U << (event->user_data & 1));
+		++*head;
+		return IOU_LOOP_STOP;
+	}
+	return -1;
+}

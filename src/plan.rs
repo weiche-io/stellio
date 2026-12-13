@@ -1,9 +1,12 @@
 //! lower borrowed operations into the fixed-size map shared by both drivers.
 
+use std::io;
 use std::marker::PhantomData;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 
 use io_uring::opcode::{Fsync, PollAdd, Shutdown, Splice};
+
+use super::{Error, Result};
 
 /// maximum number of instructions in a single submission.
 pub const CAPACITY: usize = 16;
@@ -183,8 +186,45 @@ pub struct Batch {
     pub reserved: u32,
 }
 
+pub type Pipes = [Option<(io::PipeReader, io::PipeWriter)>; 2];
+
 impl Batch {
     pub fn failed(&self) -> Option<(usize, &Program)> {
         self.branches.iter().enumerate().find(|(_, p)| p.error < 0)
+    }
+
+    pub fn compile<const A: usize, const B: usize>(
+        first: &[Op<'_>; A],
+        second: &[Op<'_>; B],
+    ) -> Self {
+        Self {
+            branches: [Program::compile(first), Program::compile(second)],
+            ..Self::default()
+        }
+    }
+
+    pub fn pipes(&mut self) -> io::Result<Pipes> {
+        let mut pipes = [None, None];
+        for (program, pipe) in self.branches.iter_mut().zip(&mut pipes) {
+            if program.needs_pipe() {
+                let (reader, writer) = io::pipe()?;
+                program.reader = reader.as_raw_fd();
+                program.writer = writer.as_raw_fd();
+                *pipe = Some((reader, writer));
+            }
+        }
+        Ok(pipes)
+    }
+
+    pub fn check(&self) -> Result<()> {
+        // preserve the original CQE failure even if a sibling was cancelled.
+        if let Some((branch, job)) = self.failed() {
+            return Err(Error {
+                branch: Some(branch),
+                operation: Some(job.pc as usize),
+                source: io::Error::from_raw_os_error(-job.error),
+            });
+        }
+        Ok(())
     }
 }

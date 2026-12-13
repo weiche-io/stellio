@@ -3,9 +3,18 @@ use std::{io, path::Path, process::Command};
 
 #[test]
 fn completion_sequences() -> io::Result<()> {
-    let binary = Path::new(env!("CARGO_TARGET_TMPDIR")).join("flow");
+    run("flow")
+}
+
+#[test]
+fn multishot_sequences() -> io::Result<()> {
+    run("multishot")
+}
+
+fn run(name: &str) -> io::Result<()> {
+    let binary = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
     let status = Command::new("cc")
-        .args(["-O2", "tests/flow.c", "-o"])
+        .args(["-O2", &format!("tests/{name}.c"), "-o"])
         .arg(&binary)
         .status()?;
     // never run a stale test binary after a compilation failure.

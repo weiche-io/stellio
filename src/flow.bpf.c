@@ -1,28 +1,4 @@
-#include <linux/errno.h>
-#include <linux/io_uring.h>
-#include <linux/poll.h>
-#include <bpf/bpf_helpers.h>
-#include <bpf/bpf_tracing.h>
-
-char LICENSE[] SEC("license") = "Dual BSD/GPL";
-
-/* the sleepable io_uring struct_ops ABI in linux 7.3 */
-struct iou_ctx {};
-struct iou_loop_params { __u32 cq_wait_idx; };
-struct io_uring_bpf_ops {
-	int (*loop_step)(struct iou_ctx *, struct iou_loop_params *);
-	__u32 ring_fd;
-};
-enum { IOU_REGION_CQ = 1, IOU_REGION_SQ = 2 };
-enum { IOU_LOOP_CONTINUE, IOU_LOOP_STOP };
-
-extern __u8 *bpf_io_uring_get_region(struct iou_ctx *, __u32, unsigned long) __ksym;
-extern int bpf_io_uring_submit_sqes(struct iou_ctx *, __u32) __ksym;
-
-/* filled from io_uring_setup before verification */
-const volatile struct layout {
-	__u32 head, tail, cqes, mask;
-} cq;
+#include "loop.h"
 
 /* the instruction and program layouts mirror plan.rs */
 #define CAPACITY 16
@@ -54,6 +30,7 @@ struct scheduler {
 	__u32 start[SLOTS], done[SLOTS];
 	__u32 queued, completed, goal;
 	__s32 fatal;
+	struct control control;
 } pool;
 
 enum { CANCEL = 2 };
@@ -196,6 +173,12 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 
 	__u32 *head = base + cq.head, *tail = base + cq.tail;
 	struct io_uring_cqe *entries = base + cq.cqes;
+	struct io_uring_cqe *event = !pool.queued && *head != *tail ? &entries[*head & cq.mask] : 0;
+	int action = control_step(&pool.control, ring, sqe, event, head, wait);
+
+	if (action != -1)
+		return action < 0 ? fatal(action) : action;
+
 	__u32 queued = pool.queued, slot, lane = 0;
 	int n = 0, completion = !queued;
 

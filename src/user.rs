@@ -6,7 +6,7 @@ use io_uring::opcode::{AsyncCancel, Fsync, PollAdd, Shutdown, Splice};
 use io_uring::{IoUring, squeue::Entry, types::Fd};
 
 use super::plan::{Batch, Program};
-use super::{MAX_RELAYS, Scheduler};
+use super::{CONTROL_TAG, Control, MAX_RELAYS, POLL_CANCEL, Scheduler};
 
 pub struct User {
     ring: IoUring,
@@ -17,12 +17,12 @@ pub struct User {
 
 impl User {
     pub fn new() -> io::Result<Self> {
-        // at most two live tags per slot, even during sibling cancellation.
+        // allow two tags per relay plus the runtime wake and deadline polls.
         let ring = IoUring::builder()
             .setup_single_issuer()
             .setup_defer_taskrun()
             .setup_no_sqarray()
-            .build(2 * MAX_RELAYS as u32)?;
+            .build(2 * MAX_RELAYS as u32 + 2)?;
         Ok(Self {
             ring,
             slots: vec![Batch::default(); MAX_RELAYS],
@@ -154,13 +154,69 @@ impl Scheduler for User {
     }
 
     fn wait(&mut self, count: usize) -> io::Result<u64> {
+        self.drive_until(count, &mut Control::default())
+    }
+
+    fn turn(&mut self, control: &mut Control) -> io::Result<(u64, bool)> {
+        for (i, &fd) in control.fd.iter().enumerate() {
+            // polls are one-shot. a live one still references this descriptor.
+            if control.armed & (1 << i) == 0 {
+                let poll = PollAdd::new(Fd(fd), libc::POLLIN as u32).build();
+                Self::queue(&mut self.ring, poll, CONTROL_TAG + i as u64)?;
+                control.armed |= 1 << i;
+            }
+        }
+        while control.count != 0 {
+            control.count -= 1;
+            let wait = control.polls[control.count as usize];
+            let (op, tag) = if wait.fd < 0 {
+                (AsyncCancel::new(wait.tag).build(), POLL_CANCEL)
+            } else {
+                (PollAdd::new(Fd(wait.fd), wait.mask).build(), wait.tag)
+            };
+            Self::queue(&mut self.ring, op, tag)?;
+        }
+        let enters = self.drive_until(1, control)?;
+        Ok((enters, !self.done.is_empty()))
+    }
+
+    fn pop(&mut self) -> (usize, Batch) {
+        let id = self.done.pop().unwrap();
+        (id, self.slots[id])
+    }
+}
+
+impl User {
+    fn drive_until(&mut self, count: usize, control: &mut Control) -> io::Result<u64> {
         let mut enters = 0;
         while let Some(id) = self.ready.pop() {
             self.advance(id)?;
         }
         while self.done.len() < count {
+            // batch callers leave the budget disabled. runtime callers
+            // must return to local tasks even under continuous completions.
+            if control.budget != 0 {
+                control.budget -= 1;
+                if control.budget == 0 {
+                    break;
+                }
+            }
             let next = self.ring.completion().next();
             if let Some(cqe) = next {
+                // readiness and its cancellation have their own tag range.
+                if cqe.user_data() >= POLL_CANCEL {
+                    control.completed = cqe.user_data();
+                    control.result = cqe.result();
+                    break;
+                }
+                // a control event never owns a relay slot.
+                if cqe.user_data() >= CONTROL_TAG {
+                    if cqe.result() < 0 {
+                        return Err(io::Error::from_raw_os_error(-cqe.result()));
+                    }
+                    control.armed &= !(1 << (cqe.user_data() - CONTROL_TAG));
+                    break;
+                }
                 let id = (cqe.user_data() >> 2) as usize;
                 let lane = cqe.user_data() & 3;
                 let batch = &mut self.slots[id];
@@ -187,10 +243,5 @@ impl Scheduler for User {
             }
         }
         Ok(enters)
-    }
-
-    fn pop(&mut self) -> (usize, Batch) {
-        let id = self.done.pop().unwrap();
-        (id, self.slots[id])
     }
 }

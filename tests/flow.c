@@ -3,7 +3,7 @@
 #define work pool.slots[0]
 #define job work.branches[0]
 
-const volatile struct layout cq = { 0, 4, 8, 3 };
+const volatile struct layout cq = { 0, 4, 8, 3, SLOTS };
 static struct {
 	__u32 head, tail;
 	struct io_uring_cqe entries[4];
@@ -200,4 +200,27 @@ int main(void)
 	assert(pool.completed == 1 && pool.done[0] == last && job.pending);
 	assert(complete(POLLOUT) && pool.completed == 2 && !job.error);
 	assert(pool.done[1] == 0 && job.steps[0].result == POLLOUT);
+
+	/* a worker can enter with no relays. arm the two control polls
+	 * once and yield at the step limit without consuming a relay. */
+	pool = (struct scheduler) {
+		.goal = 1, .control = { .fd = { 42, 43 }, .budget = 3 },
+	};
+	struct iou_loop_params wait = {};
+	for (int i = 0; i < 2; i++) {
+		assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
+		assert(wait.cq_wait_idx == ring.head && sq.opcode == IORING_OP_POLL_ADD);
+		assert(sq.fd == 42 + i && sq.user_data == CONTROL_TAG + i);
+	}
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
+	assert(!pool.completed && pool.control.armed == 3);
+
+	/* a timer wake keeps the other poll armed and only rearms the timer. */
+	pool.control.budget = 8;
+	assert(tagged(CONTROL_TAG + 1, POLLIN) == IOU_LOOP_STOP);
+	assert(!pool.completed && !pool.fatal && pool.control.armed == 1);
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
+	assert(sq.fd == 43 && sq.user_data == CONTROL_TAG + 1);
+	assert(tagged(CONTROL_TAG, POLLIN) == IOU_LOOP_STOP);
+	assert(!pool.completed && !pool.fatal && pool.control.armed == 2);
 }

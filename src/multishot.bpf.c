@@ -1,0 +1,277 @@
+#include "loop.h"
+
+/* one FIFO and one provided buffer group per TCP direction. the producer
+ * consumes descriptors in bid order. only the oldest can be in send. */
+#define SLOTS 1024
+#define COUNT 8
+#define SIZE 16384
+#define STRIDE 4096
+#define MASK (COUNT - 1)
+enum { RX, TX, FIN, CANCEL = 8 };
+
+struct lane {
+	__u64 data, start, bytes, received, recycled, shots, starved, short_sends;
+	__u32 lengths[COUNT], offset;
+	__s32 from, to;
+	__u32 receiving, writing, eof, done;
+};
+
+struct transfer {
+	struct lane lanes[2];
+	__u64 completions;
+	__s32 error;
+	__u32 live, cancelling, rearm;
+};
+
+struct scheduler {
+	struct transfer slots[SLOTS];
+	__u32 start[SLOTS], done[SLOTS];
+	__u32 queued, completed, goal;
+	__s32 fatal;
+	struct control control;
+} pool;
+
+/* keep error stores distinct from the loop parameter write */
+static __noinline int fatal(int error)
+{
+	pool.fatal = error;
+	return IOU_LOOP_STOP;
+}
+
+static __always_inline void receive(struct io_uring_sqe *sqe, struct lane *p, __u32 group)
+{
+	__u32 key = (group >> 1) * 16 + (group & 1) * 4;
+
+	*sqe = (struct io_uring_sqe) {
+		.opcode = IORING_OP_RECV,
+		.fd = p->from,
+		.flags = IOSQE_BUFFER_SELECT,
+		.ioprio = IORING_RECV_MULTISHOT,
+		.buf_group = group,
+		.user_data = key + RX,
+	};
+	p->receiving = 1;
+	p->shots++;
+}
+
+static __always_inline int complete(struct lane *p, __u32 op, int n,
+				    __u32 flags, volatile __u16 *tail)
+{
+	if (op == RX) {
+		/* a terminal CQE can still contain data. only MORE promises
+		 * another completion from this particular request. */
+		if (n == -ENOBUFS) {
+			p->starved++;
+			return 0;
+		}
+		if (n < 0)
+			return n;
+		if (!n) {
+			p->eof = 1;
+			return 0;
+		}
+		__u32 next = p->received & MASK;
+
+		/* reject malformed selection before using a payload address */
+		if (!(flags & IORING_CQE_F_BUFFER) || (flags >> 16) != next ||
+		    p->received - p->recycled >= COUNT || n > SIZE)
+			return -EPROTO;
+		p->lengths[next] = n;
+		p->received++;
+	} else if (n < 0) {
+		return n;
+	} else if (op == TX) {
+		__u32 len = p->lengths[p->recycled & MASK];
+
+		/* a stalled or oversized send cannot advance the FIFO */
+		if (!n || p->offset > len || n > len - p->offset)
+			return -EIO;
+		p->offset += n;
+		p->bytes += n;
+		if (p->offset < len) {
+			p->short_sends++;
+		} else {
+			p->offset = 0;
+			p->recycled++;
+			/* descriptors never change. after the last byte's CQE
+			 * publish exactly this slot back to the same group. */
+			*tail = (__u16)(COUNT + p->recycled);
+		}
+	} else {
+		p->done = 1;
+	}
+	return 0;
+}
+
+static __always_inline int advance(struct io_uring_sqe *sqe, struct lane *p,
+				   __u32 group, __u32 rearm)
+{
+	__u32 key = (group >> 1) * 16 + (group & 1) * 4;
+
+	if (!p->writing && p->received != p->recycled) {
+		__u32 bid = p->recycled & MASK;
+
+		*sqe = (struct io_uring_sqe) {
+			.opcode = IORING_OP_SEND,
+			.fd = p->to,
+			.addr = p->data + bid * SIZE + p->offset,
+			.len = p->lengths[bid] - p->offset,
+			.user_data = key + TX,
+		};
+		p->writing = 1;
+		/* the send retains the oldest slot. rearm only on free credits,
+		 * and only after the previous receive lost MORE. */
+		if (!p->receiving && !p->eof && p->received - p->recycled <= rearm) {
+			receive(sqe + 1, p, group);
+			return 2;
+		}
+		return 1;
+	}
+	if (p->receiving || p->done)
+		return 0;
+	if (p->writing) {
+		/* ENOBUFS can arrive after sends have already returned slots */
+		if (p->eof || p->received - p->recycled > rearm)
+			return 0;
+	}
+	if (!p->eof) {
+		receive(sqe, p, group);
+	} else {
+		*sqe = (struct io_uring_sqe) {
+			.opcode = IORING_OP_SHUTDOWN,
+			.fd = p->to,
+			.len = 1, /* SHUT_WR */
+			.user_data = key + FIN,
+		};
+		p->writing = 1;
+	}
+	return 1;
+}
+
+/* cancel by tag, including both directions. a CQE already on the CQ
+ * races cancellation and must still be consumed before recycling the slot. */
+static __always_inline void cancel(struct io_uring_sqe *sq, __u32 key)
+{
+#pragma unroll
+	for (int i = 0; i < 4; i++)
+		sq[i] = (struct io_uring_sqe) {
+			.opcode = IORING_OP_ASYNC_CANCEL,
+			.fd = -1,
+			.addr = key + (i / 2) * 4 + (i % 2),
+			.user_data = key + CANCEL + i,
+		};
+}
+
+SEC("struct_ops.s/step")
+int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
+{
+	void *base = bpf_io_uring_get_region(ring, IOU_REGION_CQ,
+		cq.cqes + (cq.mask + 1) * sizeof(struct io_uring_cqe));
+	struct io_uring_sqe *sq = (void *)bpf_io_uring_get_region(
+		ring, IOU_REGION_SQ, 4 * sizeof(*sq));
+	void *groups = bpf_io_uring_get_region(ring, IOU_REGION_MEM, cq.slots * 2 * STRIDE);
+
+	/* all three mappings must cover the advertised layout */
+	if (!base || !sq || !groups)
+		return fatal(-EFAULT);
+
+	__u32 *head = base + cq.head, *tail = base + cq.tail;
+	struct io_uring_cqe *entries = base + cq.cqes;
+	struct io_uring_cqe *event = !pool.queued && *head != *tail ? &entries[*head & cq.mask] : 0;
+	int action = control_step(&pool.control, ring, sq, event, head, wait);
+
+	if (action != -1)
+		return action < 0 ? fatal(action) : action;
+
+	__u32 queued = pool.queued;
+	int submit = 0;
+
+	if (queued) {
+		/* admissions come from a writable map. bound both lookups. */
+		if (queued > SLOTS)
+			return fatal(-EOVERFLOW);
+		__u32 slot = pool.start[--queued];
+		if (slot >= SLOTS || slot >= cq.slots)
+			return fatal(-EPROTO);
+		pool.queued = queued;
+		struct transfer *t = &pool.slots[slot];
+
+		t->live = 1;
+		receive(sq, &t->lanes[0], slot * 2);
+		receive(sq + 1, &t->lanes[1], slot * 2 + 1);
+		submit = 2;
+	} else if (*head != *tail) {
+		struct io_uring_cqe event = entries[*head & cq.mask];
+		__u64 tag = event.user_data;
+		__u32 slot = tag >> 4, op = tag & 15;
+
+		/* exclude out-of-pool tags before indexing the slot or PBUF */
+		if (tag >= SLOTS * 16 || slot >= cq.slots || op >= CANCEL + 4)
+			return fatal(-EPROTO);
+		struct transfer *t = &pool.slots[slot];
+		struct lane *a = &t->lanes[0], *b = &t->lanes[1];
+
+		if (!t->live)
+			return fatal(-EPROTO);
+		++*head;
+		t->completions++;
+		if (op >= CANCEL) {
+			/* a racing completion can have finished or already be running */
+			if (!t->cancelling || (event.res < 0 && event.res != -ENOENT &&
+					       event.res != -EALREADY))
+				return fatal(-EPROTO);
+			t->cancelling--;
+		} else {
+			__u32 id = (op >> 2) & 1, group = slot * 2 + id;
+			struct lane *p = &t->lanes[id];
+			struct io_uring_buf_ring *br = groups + group * STRIDE;
+
+			op &= 3;
+			/* unrelated completions must never release a buffer */
+			if (op > FIN)
+				return fatal(-EPROTO);
+			if (op == RX)
+				p->receiving = !!(event.flags & IORING_CQE_F_MORE);
+			else
+				p->writing = 0;
+			if (!t->error) {
+				int err = complete(p, op, event.res, event.flags, &br->tail);
+
+				if (err) {
+					t->error = err;
+					t->cancelling = 4;
+					cancel(sq, slot * 16);
+					submit = 4;
+				} else {
+					submit = advance(sq, p, group, t->rearm);
+				}
+			}
+		}
+		if (!t->cancelling && !a->receiving && !a->writing &&
+		    !b->receiving && !b->writing) {
+			__u32 done = pool.completed;
+
+			/* Rust reaps completed slots before the next admission */
+			if (done >= SLOTS)
+				return fatal(-EOVERFLOW);
+			t->live = 0;
+			pool.done[done] = slot;
+			pool.completed = ++done;
+			if (done == pool.goal)
+				return IOU_LOOP_STOP;
+		}
+	}
+
+	if (submit) {
+		int ret = bpf_io_uring_submit_sqes(ring, submit);
+
+		/* an unaccepted SQE would leave a phantom in-flight request */
+		if (ret != submit)
+			return fatal(ret < 0 ? ret : -EIO);
+	}
+	wait->cq_wait_idx = *head + !queued;
+	return IOU_LOOP_CONTINUE;
+}
+
+SEC(".struct_ops.link")
+struct io_uring_bpf_ops ops = { .loop_step = (void *)step };

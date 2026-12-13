@@ -59,9 +59,15 @@ fn origin(mut socket: TcpStream) -> io::Result<()> {
     socket.shutdown(Shutdown::Write)
 }
 
-async fn exercise(io: &mut Io<'_>, inbound: IpAddr, outbound: IpAddr) -> Result<Relay> {
+async fn sockets(
+    io: &mut Io<'_>,
+    inbound: IpAddr,
+    outbound: IpAddr,
+) -> Result<[TcpStream; 4]> {
     let front = tcp::listen(0)?;
     let back = tcp::listen(0)?;
+    // allow a full buffer group to be queued before the first receive.
+    SockRef::from(&front).set_recv_buffer_size(1024 * 1024)?;
     let client_socket =
         TcpStream::connect(SocketAddr::new(inbound, front.local_addr()?.port()))?;
     let downstream = io.accept(&front).await?;
@@ -78,6 +84,12 @@ async fn exercise(io: &mut Io<'_>, inbound: IpAddr, outbound: IpAddr) -> Result<
     // constrain both queues so a paused reader forces writable polling.
     SockRef::from(&downstream).set_send_buffer_size(8192)?;
     SockRef::from(&upstream).set_send_buffer_size(8192)?;
+    Ok([client_socket, downstream, upstream, origin_socket])
+}
+
+async fn exercise(io: &mut Io<'_>, inbound: IpAddr, outbound: IpAddr) -> Result<Relay> {
+    let [client_socket, downstream, upstream, origin_socket] =
+        sockets(io, inbound, outbound).await?;
     let client = thread::spawn(move || client(client_socket));
     let origin = thread::spawn(move || origin(origin_socket));
     let report = io.relay(&downstream, &upstream).await?;
@@ -87,6 +99,53 @@ async fn exercise(io: &mut Io<'_>, inbound: IpAddr, outbound: IpAddr) -> Result<
     assert_eq!(report.upload, UP as u64);
     assert_eq!(report.download, (HELLO.len() + DOWN + TRAILER.len()) as u64);
     Ok(report)
+}
+
+async fn pressure(io: &mut Io<'_>, v4: IpAddr, v6: IpAddr) -> Result<()> {
+    let [mut client, downstream, upstream, mut server] = sockets(io, v4, v6).await?;
+    peer(&client)?;
+    peer(&server)?;
+    SockRef::from(&client).set_send_buffer_size(1024 * 1024)?;
+    // queue more than eight 16 KiB buffers before entering the loop.
+    let upload = bytes(512 * 1024 + 7, 91);
+    client.write_all(&upload)?;
+    client.shutdown(Shutdown::Write)?;
+    server.write_all(HELLO)?;
+    server.shutdown(Shutdown::Write)?;
+    let peers = thread::spawn(move || -> io::Result<()> {
+        // withhold the upload reader until the reverse FIN crosses the relay.
+        let mut response = Vec::new();
+        client.read_to_end(&mut response)?;
+        assert_eq!(response, HELLO);
+        let mut received = Vec::new();
+        server.read_to_end(&mut received)?;
+        // buffer reuse must preserve byte order across every group wrap.
+        assert!(received == upload);
+        Ok(())
+    });
+    let report = io.relay(&downstream, &upstream).await?;
+    peers.join().unwrap()?;
+    let [up, down] = report.multishot.as_ref().unwrap();
+    // prove real exhaustion, successful rearm and multiple data CQEs per SQE.
+    assert!(up.starved > 0 && up.shots > 1 && up.received > up.shots);
+    // count both the BPF returns and the credits visible to the kernel.
+    for stats in [up, down] {
+        assert_eq!(stats.received, stats.recycled);
+        assert_eq!(stats.available, 8);
+    }
+    println!("pressure {report:?}");
+    Ok(())
+}
+
+async fn reset(io: &mut Io<'_>, v4: IpAddr, v6: IpAddr) -> Result<()> {
+    let [client, downstream, upstream, _idle] = sockets(io, v4, v6).await?;
+    SockRef::from(&client).set_linger(Some(Duration::ZERO))?;
+    drop(client);
+    let failure = io.relay(&downstream, &upstream).await.unwrap_err();
+    // cancellation of the idle multishot must preserve the initial TCP reset.
+    assert_eq!(failure.source.raw_os_error(), Some(libc::ECONNRESET));
+    println!("reset cancelled the idle reverse receive");
+    Ok(())
 }
 
 async fn cancel_idle_peer(io: &mut Io<'_>) -> Result<()> {
@@ -103,6 +162,10 @@ fn gateway(backend: Backend) -> Result<()> {
     let v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
     backend.run(async |io| {
         cancel_idle_peer(io).await?;
+        if matches!(backend, Backend::Bpf) {
+            pressure(io, v4, v6).await?;
+            reset(io, v6, v4).await?;
+        }
         for (client, server) in [(v4, v6), (v6, v4)] {
             let report = exercise(io, client, server).await?;
             println!("{backend:?} {client} -> {server} {report:?}");
