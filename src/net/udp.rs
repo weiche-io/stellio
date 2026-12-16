@@ -1,6 +1,8 @@
 //! local UDP with optional multishot reception on the worker ring.
 mod receive;
+mod send;
 pub use receive::Datagram;
+pub use send::Transmit;
 
 use super::super::runtime::datagram::Receiver;
 use std::cell::Cell;
@@ -165,5 +167,40 @@ impl MultishotUdp {
     pub async fn close(self) {
         drop(self.receiver);
         self.socket.close().await;
+    }
+}
+
+impl MultishotUdp {
+    /// request UDP_GRO before receiving. with GRO enabled, split payloads
+    /// at [Datagram::stride] and discard truncated frames. an unsupported
+    /// kernel returns an error and the socket remains usable without GRO.
+    pub fn set_gro(&self, enabled: bool) -> io::Result<()> {
+        self.option(libc::SOL_UDP, libc::UDP_GRO, enabled)
+    }
+
+    /// request local destination and ECN information for a protocol adapter.
+    /// a dual-stack listener also needs the IPv4 options for mapped senders.
+    pub fn set_recv_metadata(&self, enabled: bool) -> io::Result<()> {
+        if self.local_addr()?.is_ipv6() {
+            self.option(libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, enabled)?;
+            self.option(libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, enabled)?;
+        }
+        self.option(libc::IPPROTO_IP, libc::IP_PKTINFO, enabled)?;
+        self.option(libc::IPPROTO_IP, libc::IP_RECVTOS, enabled)
+    }
+
+    fn option(&self, level: i32, name: i32, enabled: bool) -> io::Result<()> {
+        let value = i32::from(enabled);
+        // these linux socket options take one native int synchronously.
+        let ret = unsafe {
+            libc::setsockopt(
+                self.socket.0.as_raw_fd(),
+                level,
+                name,
+                (&raw const value).cast(),
+                size_of::<i32>() as _,
+            )
+        };
+        if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }
 }
