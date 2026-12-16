@@ -28,11 +28,19 @@ const volatile struct layout {
  * outside both slot layouts. a zero budget preserves batch operation. */
 #define CONTROL_TAG 65536
 #define POLL_CANCEL (CONTROL_TAG + 2)
+#define UDP_TAG (1ULL << 63)
 #define POLL_BATCH 16
 struct interest {
 	__u64 tag;
 	__s32 fd;
 	__u32 mask;
+	__u64 msg;
+};
+
+struct packet {
+	__u64 tag;
+	__s32 result;
+	__u32 flags;
 };
 
 /* FIFO lengths observed on the last two returns to the executor. */
@@ -48,6 +56,8 @@ struct control {
 	__s32 result;
 	__u64 completed;
 	struct probe probe;
+	struct packet packets[POLL_BATCH];
+	__u32 received;
 };
 
 /* consume control events too. only payload counts toward data backlog. */
@@ -117,6 +127,17 @@ static __always_inline int control_step(struct control *c, struct iou_ctx *ring,
 				.addr = p->tag,
 				.user_data = POLL_CANCEL,
 			};
+		} else if (p->tag & UDP_TAG) {
+			*sq = (struct io_uring_sqe) {
+				.opcode = IORING_OP_RECVMSG,
+				.fd = p->fd,
+				.flags = IOSQE_BUFFER_SELECT,
+				.ioprio = IORING_RECV_MULTISHOT,
+				.buf_group = p->mask,
+				.addr = p->msg,
+				.len = 1,
+				.user_data = p->tag,
+			};
 		} else {
 			*sq = (struct io_uring_sqe) {
 				.opcode = IORING_OP_POLL_ADD,
@@ -132,6 +153,27 @@ static __always_inline int control_step(struct control *c, struct iou_ctx *ring,
 		wait->cq_wait_idx = *head;
 		return IOU_LOOP_CONTINUE;
 	}
+	/* collect adjacent recvmsg CQEs, including terminal errors. never
+	 * wait for another packet to fill a partial batch. */
+	if (event && (event->user_data & UDP_TAG)) {
+		__u32 n = c->received;
+
+		/* the writable count must not index outside the control map */
+		if (n >= POLL_BATCH)
+			return -EOVERFLOW;
+		c->packets[n] = (struct packet) {
+			.tag = event->user_data,
+			.result = event->res,
+			.flags = event->flags,
+		};
+		c->received = n + 1;
+		++*head;
+		consumed(c, event->res > 0);
+		wait->cq_wait_idx = *head;
+		return n + 1 == POLL_BATCH ? IOU_LOOP_STOP : IOU_LOOP_CONTINUE;
+	}
+	if (c->received)
+		return IOU_LOOP_STOP;
 	if (event && event->user_data >= POLL_CANCEL) {
 		c->completed = event->user_data;
 		c->result = event->res;

@@ -118,11 +118,11 @@ impl Multishot {
     pub fn new(capacity: usize) -> io::Result<Self> {
         let mut buffers = Buffers::new(capacity)?;
         // the state mirrors the scheduler map. the CQ has room for all buffers,
-        // terminal receives, outstanding sends and targeted cancellations.
+        // terminal receives, outstanding sends and a UDP burst on small workers.
         let mut ring = unsafe {
             Ring::<State>::load(
                 OBJECT,
-                16 * capacity as u32,
+                (16 * capacity as u32).max(64),
                 capacity as u32,
                 buffers.groups as u32,
             )?

@@ -67,6 +67,7 @@ pub const MAX_RELAYS: usize = 1024;
 // shared with loop.h. poll tags must be distinct from every relay tag.
 const CONTROL_TAG: u64 = 65536;
 const POLL_CANCEL: u64 = CONTROL_TAG + 2;
+const UDP_TAG: u64 = 1 << 63;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -74,6 +75,15 @@ struct Interest {
     tag: u64,
     fd: i32,
     mask: u32,
+    msg: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Packet {
+    tag: u64,
+    result: i32,
+    flags: u32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -87,6 +97,8 @@ struct Control {
     result: i32,
     completed: u64,
     probe: Probe,
+    packets: [Packet; 16],
+    received: u32,
 }
 
 // keep the layout in sync with struct probe in loop.h.

@@ -39,7 +39,7 @@ impl Waits {
             // a cancelled wait or a racing readiness CQE can retire this tag.
             let Some(entry) = self.live.get_mut(&tag) else { continue };
             let fd = if entry.waker.is_some() { entry.socket.as_raw_fd() } else { -1 };
-            control.polls[n] = Interest { tag, fd, mask: entry.mask };
+            control.polls[n] = Interest { tag, fd, mask: entry.mask, msg: 0 };
             entry.submitted = true;
             n += 1;
         }
@@ -131,6 +131,7 @@ pub fn wait(socket: Rc<impl AsRawFd + 'static>, events: i16) -> Registration {
     let tag = local
         .id()
         .checked_add(POLL_CANCEL + 1)
+        .filter(|tag| *tag < super::super::UDP_TAG)
         .expect("poll tag space exhausted");
     let mut waits = local.waits.borrow_mut();
     waits.pending.push_back(tag);

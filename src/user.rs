@@ -2,11 +2,11 @@
 
 use std::io;
 
-use io_uring::opcode::{AsyncCancel, PollAdd, Shutdown, Splice};
+use io_uring::opcode::{AsyncCancel, PollAdd, RecvMsgMulti, Shutdown, Splice};
 use io_uring::{IoUring, squeue::Entry, types::Fd};
 
 use super::splice::{Batch, Lane};
-use super::{CONTROL_TAG, Control, MAX_RELAYS, POLL_CANCEL, Scheduler};
+use super::{CONTROL_TAG, Control, MAX_RELAYS, POLL_CANCEL, Packet, Scheduler, UDP_TAG};
 
 pub struct User {
     ring: IoUring,
@@ -32,8 +32,8 @@ impl User {
     }
 
     fn queue(ring: &mut IoUring, entry: Entry, tag: u64) -> io::Result<()> {
-        // all SQEs are pointer-free and single-shot. the issuer holds the
-        // descriptors until both directions and the cancellation complete.
+        // the issuer retains socket descriptors and recvmsg storage
+        // through the terminal CQE, including a racing cancellation.
         unsafe { ring.submission().push(&entry.user_data(tag)) }
             .map_err(|_| io::Error::other("relay SQ is full"))
     }
@@ -153,6 +153,13 @@ impl Scheduler for User {
             let wait = control.polls[control.count as usize];
             let (op, tag) = if wait.fd < 0 {
                 (AsyncCancel::new(wait.tag).build(), POLL_CANCEL)
+            } else if wait.tag & UDP_TAG != 0 {
+                let recv = RecvMsgMulti::new(
+                    Fd(wait.fd),
+                    wait.msg as *const libc::msghdr,
+                    wait.mask as u16,
+                );
+                (recv.build(), wait.tag)
             } else {
                 (PollAdd::new(Fd(wait.fd), wait.mask).build(), wait.tag)
             };
@@ -185,6 +192,19 @@ impl User {
             }
             let next = self.ring.completion().next();
             if let Some(cqe) = next {
+                if cqe.user_data() & UDP_TAG != 0 {
+                    control.probe.consume(cqe.result() > 0);
+                    control.packets[control.received as usize] = Packet {
+                        tag: cqe.user_data(),
+                        result: cqe.result(),
+                        flags: cqe.flags(),
+                    };
+                    control.received += 1;
+                    if control.received as usize == control.packets.len() {
+                        break;
+                    }
+                    continue;
+                }
                 // control, cancellation and readiness entries occupy FIFO positions too.
                 if cqe.user_data() >= CONTROL_TAG {
                     control.probe.consume(false);
@@ -231,6 +251,10 @@ impl User {
                 }
                 self.advance(id)?;
                 continue;
+            }
+            // never park with an undelivered datagram.
+            if control.received != 0 {
+                break;
             }
             enters += 1;
             match self.ring.submit_and_wait(1) {
