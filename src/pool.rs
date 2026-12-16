@@ -56,6 +56,14 @@ impl Pool {
         })
     }
 
+    pub fn fd(&self) -> io::Result<std::os::fd::BorrowedFd<'_>> {
+        match &self.driver {
+            Some(Driver::Splice(driver, _)) => Ok(driver.fd()),
+            Some(Driver::Multishot(driver)) => Ok(driver.fd()),
+            None => Err(io::Error::other("ring retired")),
+        }
+    }
+
     fn driver(&mut self) -> io::Result<&mut Driver> {
         // never re-enter a ring with an unknown submission state.
         self.driver.as_mut().ok_or_else(|| io::Error::other("ring retired"))

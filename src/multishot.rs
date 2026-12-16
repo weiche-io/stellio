@@ -115,6 +115,11 @@ impl Drop for Multishot {
 }
 
 impl Multishot {
+    pub fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.ring.fd().as_fd()
+    }
+
     pub fn new(capacity: usize) -> io::Result<Self> {
         let mut buffers = Buffers::new(capacity)?;
         // the state mirrors the scheduler map. the CQ has room for all buffers,

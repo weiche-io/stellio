@@ -40,6 +40,7 @@ pub mod net;
 mod pool;
 mod runtime;
 mod splice;
+mod uring;
 mod user;
 
 use self::splice::Batch;
@@ -140,6 +141,7 @@ impl Probe {
 // only the issuer allocates slots. a slot can be reused after pop, when
 // both its branches and any outstanding cancellation have been reaped.
 trait Scheduler {
+    fn fd(&self) -> std::os::fd::BorrowedFd<'_>;
     fn turn(&mut self, control: &mut Control) -> io::Result<(u64, bool)>;
     fn schedule(&mut self, id: usize, batch: Batch);
     fn progress(&mut self, id: usize) -> RelayProgress;

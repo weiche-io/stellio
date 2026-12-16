@@ -130,6 +130,12 @@ impl Lane {
 const CANCEL: u64 = 2;
 
 impl Scheduler for User {
+    fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::{AsRawFd, BorrowedFd};
+        // the borrow cannot outlive this driver's IoUring.
+        unsafe { BorrowedFd::borrow_raw(self.ring.as_raw_fd()) }
+    }
+
     fn progress(&mut self, id: usize) -> super::RelayProgress {
         self.slots[id].progress()
     }

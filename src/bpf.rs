@@ -187,6 +187,11 @@ impl Bpf {
 }
 
 impl Scheduler for Bpf {
+    fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.0.fd().as_fd()
+    }
+
     fn progress(&mut self, id: usize) -> super::RelayProgress {
         self.0.state().slots[id].progress()
     }

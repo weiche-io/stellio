@@ -1,0 +1,65 @@
+//! ring registrations and page-aligned storage shared by TCP and UDP.
+use std::io;
+use std::os::fd::AsRawFd;
+use std::ptr::NonNull;
+
+use linux_raw_sys::io_uring::{self as sys, io_uring_register_op as Register};
+
+pub struct Mapping {
+    pub base: NonNull<u8>,
+    pub len: usize,
+}
+
+impl Mapping {
+    pub fn new(len: usize) -> io::Result<Self> {
+        // a private, page-aligned allocation keeps the descriptors stationary.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        // MAP_FAILED is non-null and must never be used as a pointer.
+        if mapping == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { base: NonNull::new(mapping.cast()).unwrap(), len })
+    }
+}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        // the caller drains outstanding requests before releasing the mapping.
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
+    }
+}
+
+// each caller supplies exactly one matching UAPI structure.
+pub fn register<T>(fd: &impl AsRawFd, op: Register, arg: &mut T) -> io::Result<()> {
+    let ret = unsafe {
+        libc::syscall(libc::SYS_io_uring_register, fd.as_raw_fd(), op as u32, arg, 1u32)
+    };
+    // setup is unusable if either registration failed.
+    if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+// cancel a payload-bearing operation before its storage can be unmapped.
+pub fn cancel(fd: &impl AsRawFd, tag: u64) -> io::Result<()> {
+    let mut cancel: sys::io_uring_sync_cancel_reg = unsafe { std::mem::zeroed() };
+    cancel.addr = tag;
+    cancel.timeout.tv_sec = -1;
+    cancel.timeout.tv_nsec = -1;
+    loop {
+        match register(fd, Register::IORING_REGISTER_SYNC_CANCEL, &mut cancel) {
+            Ok(()) => break,
+            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}

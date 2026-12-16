@@ -1,9 +1,9 @@
 //! the same descriptor pages serve as PBUF descriptors and as IOU_REGION_MEM.
 //! only the kernel and the attached step access them during enter.
 
+use super::super::uring::{self, Mapping, register};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::ptr::NonNull;
 
 use linux_raw_sys::io_uring::{self as sys, io_uring_register_op as Register};
 
@@ -20,25 +20,8 @@ pub const fn groups(capacity: usize) -> usize {
 }
 
 pub struct Buffers {
-    base: NonNull<u8>,
+    mapping: Mapping,
     pub groups: usize,
-    len: usize,
-}
-
-impl Drop for Buffers {
-    fn drop(&mut self) {
-        // the owner retires the ring before releasing its private mapping.
-        unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
-    }
-}
-
-// each caller supplies exactly one matching UAPI structure.
-fn register<T>(fd: &impl AsRawFd, op: Register, arg: &mut T) -> io::Result<()> {
-    let ret = unsafe {
-        libc::syscall(libc::SYS_io_uring_register, fd.as_raw_fd(), op as u32, arg, 1u32)
-    };
-    // setup is unusable if either registration failed.
-    if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
 
 impl Buffers {
@@ -49,45 +32,27 @@ impl Buffers {
         if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != STRIDE as libc::c_long {
             return Err(io::Error::other("multishot requires 4 KiB pages"));
         }
-        // a private, page-aligned allocation keeps the descriptors stationary.
-        let mapping = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        // MAP_FAILED is non-null and must never be used as a pointer.
-        if mapping == libc::MAP_FAILED {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            base: NonNull::new(mapping.cast()).unwrap(),
-            groups,
-            len,
-        })
+        Ok(Self { mapping: Mapping::new(len)?, groups })
     }
 
     // a lane without a lease can always make progress in its own page.
     pub fn direct(&self, lane: usize) -> u64 {
-        self.base.as_ptr() as u64 + (self.groups * GROUP + lane * DIRECT) as u64
+        self.mapping.base.as_ptr() as u64 + (self.groups * GROUP + lane * DIRECT) as u64
     }
 
     pub fn payload(&self, id: usize) -> u64 {
-        self.base.as_ptr() as u64 + (self.groups * STRIDE + id * COUNT * SIZE) as u64
+        self.mapping.base.as_ptr() as u64
+            + (self.groups * STRIDE + id * COUNT * SIZE) as u64
     }
 
     fn entries(&self, id: usize) -> *mut sys::io_uring_buf {
-        self.base.as_ptr().wrapping_add(id * STRIDE).cast()
+        self.mapping.base.as_ptr().wrapping_add(id * STRIDE).cast()
     }
 
     pub fn attach(&mut self, fd: &impl AsRawFd) -> io::Result<()> {
         // this region is for the callback only. no registered wait arguments.
         let mut desc = sys::io_uring_region_desc {
-            user_addr: self.base.as_ptr() as u64,
+            user_addr: self.mapping.base.as_ptr() as u64,
             size: (self.groups * STRIDE) as u64,
             flags: sys::IORING_MEM_REGION_TYPE_USER as u32,
             ..unsafe { std::mem::zeroed() }
@@ -153,18 +118,7 @@ impl Buffers {
 // for a racing request. shutdown and cancel carry no payload.
 pub fn quiesce(fd: &impl AsRawFd, slot: usize) -> io::Result<()> {
     for addr in [0, 1, 4, 5] {
-        let mut cancel: sys::io_uring_sync_cancel_reg = unsafe { std::mem::zeroed() };
-        cancel.addr = (slot as u64) << 4 | addr;
-        cancel.timeout.tv_sec = -1;
-        cancel.timeout.tv_nsec = -1;
-        loop {
-            match register(fd, Register::IORING_REGISTER_SYNC_CANCEL, &mut cancel) {
-                Ok(()) => break,
-                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
+        uring::cancel(fd, (slot as u64) << 4 | addr)?;
     }
     Ok(())
 }
@@ -183,7 +137,7 @@ mod tests {
     fn worker_budget() -> io::Result<()> {
         for capacity in [1, 7, 9, 128, 256, 512, 1024] {
             let buffers = Buffers::new(capacity)?;
-            let base = buffers.base.as_ptr() as u64;
+            let base = buffers.mapping.base.as_ptr() as u64;
             // neither the last leased group nor a private page may alias another tier.
             assert_eq!(
                 buffers.payload(buffers.groups - 1) + (COUNT * SIZE) as u64,
@@ -191,14 +145,14 @@ mod tests {
             );
             assert_eq!(
                 buffers.direct(2 * capacity - 1) + DIRECT as u64,
-                base + buffers.len as u64
+                base + buffers.mapping.len as u64
             );
             // an uneven worker still needs two independent windows for its first pair.
             assert_eq!(buffers.groups, 2 * capacity.div_ceil(8));
         }
         let full = Buffers::new(1024)?;
         // guard against restoring a full burst window per direction at startup.
-        assert_eq!((full.groups, full.len), (256, 41 << 20));
+        assert_eq!((full.groups, full.mapping.len), (256, 41 << 20));
         Ok(())
     }
 
