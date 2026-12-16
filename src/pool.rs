@@ -2,6 +2,7 @@
 use std::io;
 use std::net::{Shutdown, TcpStream};
 
+use super::runtime::datagram::Streams;
 use super::{
     Control, MAX_RELAYS, Relay, RelayProgress, Scheduler, bpf::Bpf, multishot::Multishot,
     splice::Batch, user::User,
@@ -30,6 +31,7 @@ struct Pending {
 pub struct Pool {
     // retire the ring before releasing descriptors on early exit.
     driver: Option<Driver>,
+    pub streams: Streams,
     slots: Vec<Option<Pending>>,
     free: Vec<usize>,
     enters: u64,
@@ -49,6 +51,7 @@ impl Pool {
         };
         Ok(Self {
             driver: Some(driver),
+            streams: Streams::default(),
             slots: (0..capacity).map(|_| None).collect(),
             free: (0..capacity).rev().collect(),
             enters: 0,
@@ -56,12 +59,20 @@ impl Pool {
         })
     }
 
-    pub fn fd(&self) -> io::Result<std::os::fd::BorrowedFd<'_>> {
-        match &self.driver {
-            Some(Driver::Splice(driver, _)) => Ok(driver.fd()),
-            Some(Driver::Multishot(driver)) => Ok(driver.fd()),
-            None => Err(io::Error::other("ring retired")),
+    pub fn udp(&mut self) -> io::Result<(std::os::fd::BorrowedFd<'_>, &mut Streams)> {
+        let fd = match &self.driver {
+            Some(Driver::Splice(driver, _)) => driver.fd(),
+            Some(Driver::Multishot(driver)) => driver.fd(),
+            None => return Err(io::Error::other("ring retired")),
+        };
+        Ok((fd, &mut self.streams))
+    }
+
+    fn retire(&mut self) {
+        if let Ok((fd, streams)) = self.udp() {
+            streams.quiesce(fd);
         }
+        self.driver = None;
     }
 
     fn driver(&mut self) -> io::Result<&mut Driver> {
@@ -125,7 +136,7 @@ impl Pool {
         let result = self.advance(control);
         // a failed submission or unknown buffer cursor prevents slot reuse.
         if result.is_err() {
-            self.driver = None;
+            self.retire();
         }
         result
     }
@@ -154,5 +165,11 @@ impl Pool {
         self.free.push(id);
         let enters = self.enters - pending.before;
         Ok(Some((pending.key, report.map(|r| Relay { enters, ..r }))))
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.retire();
     }
 }

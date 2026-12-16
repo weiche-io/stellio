@@ -1,6 +1,7 @@
 //! a worker-local executor. tasks, timers and relays share a single issuer.
 //! ordinary futures are polled only in Rust, including on the BPF paths.
 mod capacity;
+pub mod datagram;
 pub use capacity::{Issuer, Pressure, Ticket, issuer};
 mod notify;
 mod pressure;
@@ -216,8 +217,12 @@ impl Runtime {
             }
 
             let next = self.monitor.update(&local.issuer, local.next_deadline());
-            let more = local.waits.borrow_mut().prepare(&mut self.clock.control);
-            let active = local.pool.borrow().available() < self.capacity
+            let (udp, backlog) =
+                local.pool.borrow_mut().streams.prepare(&mut self.clock.control);
+            let more =
+                local.waits.borrow_mut().prepare(&mut self.clock.control) || backlog;
+            let active = udp
+                || local.pool.borrow().available() < self.capacity
                 || local.waits.borrow().active();
             if !local.ready.prepare(active, more) {
                 continue;
@@ -232,6 +237,18 @@ impl Runtime {
                 .finish(&mut self.clock.control.probe, begin, Instant::now());
             if let Some((id, report)) = result {
                 local.complete(id, report);
+            }
+            for &packet in
+                &self.clock.control.packets[..self.clock.control.received as usize]
+            {
+                let wake = {
+                    let mut pool = local.pool.borrow_mut();
+                    let (fd, streams) = pool.udp()?;
+                    streams.finish(fd, packet)?
+                };
+                if let Some(waker) = wake {
+                    waker.wake();
+                }
             }
             let (wake, retired) = local.waits.borrow_mut().finish(&self.clock.control)?;
             drop(retired);

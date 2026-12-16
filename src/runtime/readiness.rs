@@ -33,7 +33,7 @@ impl Waits {
     /// fill the command stack in reverse so the driver submits in FIFO order.
     pub fn prepare(&mut self, control: &mut Control) -> bool {
         control.completed = 0;
-        let mut n = 0;
+        let mut n = control.count as usize;
         while n < control.polls.len() {
             let Some(tag) = self.pending.pop_front() else { break };
             // a cancelled wait or a racing readiness CQE can retire this tag.
