@@ -205,3 +205,58 @@ fn protocol_socket_keeps_its_guard() -> io::Result<()> {
         Ok::<_, io::Error>(())
     }))??
 }
+
+#[test]
+fn simultaneous_listeners_and_worker_drop() -> io::Result<()> {
+    use futures::future::try_join_all;
+    let mut worker = Runtime::with_capacity(1)?;
+    let (servers, retained) =
+        worker.block_on(timeout(Duration::from_secs(5), async {
+            let client = UdpSocket::bind((V6, 0).into())?;
+            let mut servers = Vec::new();
+            // exceed the command and CQE batches with independent buffer groups.
+            for i in 0..24u8 {
+                let server = UdpSocket::bind((V6, 0).into())?.into_multishot(4, 2048)?;
+                client.send_to(&[i], server.local_addr()?).await?;
+                servers.push(server);
+            }
+            let packets = try_join_all(servers.iter_mut().map(|s| s.recv())).await?;
+            for (i, packet) in packets.iter().enumerate() {
+                // even identical bid numbers on different listeners refer to private data.
+                assert_eq!(packet.payload(), &[i as u8]);
+            }
+            // leave all the multishots armed across the root return.
+            Ok::<_, io::Error>((servers, packets))
+        }))???;
+    drop(worker);
+    let addr = servers[0].local_addr()?;
+    drop(servers);
+    UdpSocket::bind(addr)?;
+    // cancellation at worker destruction cannot invalidate outstanding payloads.
+    assert_eq!(retained[23].payload(), &[23]);
+    Ok(())
+}
+
+#[test]
+fn recycle_wakes_a_parked_receiver() -> io::Result<()> {
+    use stellio::{spawn, time::sleep};
+    Runtime::with_capacity(1)?.block_on(timeout(Duration::from_secs(5), async {
+        let mut server = UdpSocket::bind((V6, 0).into())?.into_multishot(1, 65536)?;
+        let client = UdpSocket::bind((V6, 0).into())?;
+        let addr = server.local_addr()?;
+        client.send_to(&[0x5a; 65507], addr).await?;
+        client.send_to(b"next", addr).await?;
+        let held = server.recv().await?;
+        // only another task can return the one credit after ENOBUFS.
+        let release = spawn(async move {
+            sleep(Duration::from_millis(10)).await;
+            assert_eq!(held.payload(), &[0x5a; 65507]);
+            drop(held);
+        });
+        let next = server.recv().await?;
+        assert_eq!(next.payload(), b"next");
+        release.await.unwrap();
+        server.close().await;
+        Ok::<_, io::Error>(())
+    }))??
+}

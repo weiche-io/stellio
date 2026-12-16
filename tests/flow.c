@@ -3,7 +3,7 @@
 #define work pool.slots[0]
 #define job work.branches[0]
 
-const volatile struct layout cq = { 0, 4, 8, 3, SLOTS };
+const volatile struct layout cq = { 0, 4, 8, 3, SLOTS, 0 };
 static struct {
 	__u32 head, tail;
 	struct io_uring_cqe entries[4];
@@ -170,6 +170,39 @@ int main(void)
 	assert(sq.fd == 43 && sq.user_data == CONTROL_TAG + 1);
 	assert(tagged(CONTROL_TAG, POLLIN) == IOU_LOOP_STOP);
 	assert(!pool.completed && !pool.fatal && pool.control.armed == 2);
+
+	/* hand a short UDP batch back immediately, without consuming the
+	 * following timer or losing the terminal CQE after a positive shot. */
+	pool.control = (struct control){
+		.armed = 3, .budget = 16, .count = 1,
+		.polls = {{ .tag = UDP_TAG | 7, .fd = 42, .mask = 65535, .msg = 0x10000 }},
+	};
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
+	assert(sq.opcode == IORING_OP_RECVMSG && sq.fd == 42 && sq.len == 1);
+	assert(sq.addr == 0x10000 && sq.user_data == (UDP_TAG | 7));
+	assert(sq.flags == IOSQE_BUFFER_SELECT && sq.buf_group == 65535);
+	assert(sq.ioprio == IORING_RECV_MULTISHOT && wait.cq_wait_idx == ring.head);
+	__u32 flags = IORING_CQE_F_BUFFER | IORING_CQE_F_MORE | (3 << 16);
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
+		.user_data = UDP_TAG | 7, .res = 401, .flags = flags,
+	};
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
+		.user_data = UDP_TAG | 7, .res = -ENOBUFS,
+	};
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
+		.user_data = CONTROL_TAG + 1, .res = POLLIN,
+	};
+	for (int i = 0; i < 2; i++) {
+		assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
+		assert(wait.cq_wait_idx == ring.head);
+	}
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
+	assert(pool.control.received == 2 && pool.control.probe.left == 1);
+	assert(pool.control.packets[0].flags == flags && pool.control.packets[0].result == 401);
+	assert(pool.control.packets[1].result == -ENOBUFS && !pool.control.packets[1].flags);
+	pool.control.received = 0;
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
+	assert(pool.control.armed == 1 && !pool.control.probe.left);
 
 	/* a budget exit with only an interrupt queued cannot create data work */
 	pool = (struct scheduler) {
