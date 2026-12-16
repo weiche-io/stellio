@@ -98,8 +98,14 @@ impl UdpSocket {
 /// a receive future leaves the stream and queued datagrams intact. dropping
 /// the socket cancels the stream and discards its unread queue.
 pub struct MultishotUdp {
-    receiver: Receiver,
+    receiver: UdpReceiver,
     socket: UdpSocket,
+}
+
+/// a multishot stream for protocols with their own sender. obtain one
+/// through [super::PollSocket::udp_receiver] on the current worker.
+pub struct UdpReceiver {
+    inner: Receiver,
     deferred: Option<io::Error>,
 }
 
@@ -108,15 +114,21 @@ impl UdpSocket {
     /// from 1 to 64 buffers and 1 to 65536 payload bytes each. large frames
     /// need room for every coalesced segment when UDP_GRO is enabled.
     pub fn into_multishot(self, count: u16, payload: usize) -> io::Result<MultishotUdp> {
-        let receiver = Receiver::new(self.0.clone(), count, payload)?;
-        Ok(MultishotUdp { receiver, socket: self, deferred: None })
+        let receiver = UdpReceiver::new(self.0.clone(), count, payload)?;
+        Ok(MultishotUdp { receiver, socket: self })
     }
 }
 
-impl MultishotUdp {
-    /// return the listener address, including an automatically allocated port.
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.socket.local_addr()
+impl UdpReceiver {
+    pub(super) fn new(
+        socket: Rc<dyn AsRawFd>,
+        count: u16,
+        payload: usize,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            inner: Receiver::new(socket, count, payload)?,
+            deferred: None,
+        })
     }
 
     /// poll one selected buffer. release at least one credit before waiting
@@ -125,7 +137,7 @@ impl MultishotUdp {
         if let Some(error) = self.deferred.take() {
             return Poll::Ready(Err(error));
         }
-        Poll::Ready(Datagram::decode(ready!(self.receiver.poll(cx))?))
+        Poll::Ready(Datagram::decode(ready!(self.inner.poll(cx))?))
     }
 
     /// wait for a packet or GRO frame. empty datagrams are valid.
@@ -156,6 +168,28 @@ impl MultishotUdp {
         })
         .await
     }
+}
+
+impl MultishotUdp {
+    /// return the listener address, including an automatically allocated port.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// poll the listener for one packet or GRO frame.
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Datagram>> {
+        self.receiver.poll_recv(cx)
+    }
+
+    /// wait for one frame. drop it to return its buffer to the listener.
+    pub async fn recv(&mut self) -> io::Result<Datagram> {
+        self.receiver.recv().await
+    }
+
+    /// append a batch as described by [UdpReceiver::recv_batch].
+    pub async fn recv_batch(&mut self, output: &mut Vec<Datagram>) -> io::Result<usize> {
+        self.receiver.recv_batch(output).await
+    }
 
     /// send a reply without competing with the stream for receives.
     pub async fn send_to(&self, buf: &[u8], peer: SocketAddr) -> io::Result<usize> {
@@ -168,9 +202,7 @@ impl MultishotUdp {
         drop(self.receiver);
         self.socket.close().await;
     }
-}
 
-impl MultishotUdp {
     /// request UDP_GRO before receiving. with GRO enabled, split payloads
     /// at [Datagram::stride] and discard truncated frames. an unsupported
     /// kernel returns an error and the socket remains usable without GRO.

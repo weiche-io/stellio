@@ -164,3 +164,44 @@ fn partial_batch_preserves_prefix() -> io::Result<()> {
         Ok::<_, io::Error>(())
     }))??
 }
+
+#[test]
+fn protocol_socket_keeps_its_guard() -> io::Result<()> {
+    use std::future::poll_fn;
+    use std::os::fd::{AsRawFd, RawFd};
+    use stellio::net::PollSocket;
+    struct Bound(std::net::UdpSocket, futures_channel::oneshot::Sender<()>);
+    impl AsRawFd for Bound {
+        fn as_raw_fd(&self) -> RawFd {
+            self.0.as_raw_fd()
+        }
+    }
+    Runtime::with_capacity(1)?.block_on(timeout(Duration::from_secs(5), async {
+        let (guard, mut retired) = futures_channel::oneshot::channel();
+        let udp = std::net::UdpSocket::bind((V6, 0))?;
+        udp.set_nonblocking(true)?;
+        let addr = udp.local_addr()?;
+        let io = PollSocket::new(Bound(udp, guard));
+        let mut rx = io.udp_receiver(8, 1500)?;
+        let mut writer = io.clone();
+        drop(io);
+        let receive = poll_fn(|cx| rx.poll_recv(cx));
+        let send = async {
+            poll_fn(|cx| writer.poll_writable(cx)).await?;
+            writer.get_ref().0.send_to(b"ping", addr)
+        };
+        let (packet, sent) = futures::try_join!(receive, send)?;
+        // a writable poll must not replace the stream or its waker.
+        assert_eq!((packet.payload(), sent), (b"ping".as_slice(), 4));
+        assert!(!writer.get_ref().1.is_canceled());
+        drop(writer);
+        drop(rx);
+        // dropping both wrappers must keep the application guard alive
+        // through the original receive CQE, then release it before rebind.
+        assert_eq!(retired.try_recv().unwrap(), None);
+        assert!(retired.await.is_err());
+        UdpSocket::bind(addr)?;
+        assert_eq!(packet.payload(), b"ping");
+        Ok::<_, io::Error>(())
+    }))??
+}

@@ -3,7 +3,7 @@
 mod poll;
 mod udp;
 pub use self::poll::PollSocket;
-pub use self::udp::{Datagram, MultishotUdp, Transmit, UdpSocket};
+pub use self::udp::{Datagram, MultishotUdp, Transmit, UdpReceiver, UdpSocket};
 
 use std::io::{self, Read, Write};
 use std::net::{self, Shutdown, SocketAddr};

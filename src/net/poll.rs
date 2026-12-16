@@ -1,5 +1,6 @@
-//! readiness for poll-based transports with their own buffer formats.
+//! poll-based transports with their own socket setup and send policy.
 use super::super::runtime::readiness::{Registration, wait};
+use super::UdpReceiver;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
@@ -37,6 +38,16 @@ impl<S> PollSocket<S> {
 }
 
 impl<S: AsRawFd + 'static> PollSocket<S> {
+    /// start a multishot consumer on a preconfigured UDP socket. keep using
+    /// this wrapper and its clones for writes, including independent writable
+    /// polls. the receiver holds the original socket and any associated guard
+    /// through the terminal CQE. use only one reader per socket.
+    ///
+    /// the buffer limits are the same as [super::UdpSocket::into_multishot].
+    pub fn udp_receiver(&self, count: u16, payload: usize) -> io::Result<UdpReceiver> {
+        UdpReceiver::new(self.socket.clone(), count, payload)
+    }
+
     /// retry a nonblocking read after each readiness notification.
     pub fn poll_read<T>(
         &mut self,
