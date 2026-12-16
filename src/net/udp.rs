@@ -113,6 +113,43 @@ impl UdpSocket {
     /// register a private pool on the current worker. choose a power of two
     /// from 1 to 64 buffers and 1 to 65536 payload bytes each. large frames
     /// need room for every coalesced segment when UDP_GRO is enabled.
+    /// registration is per listener and independent of TCP relay capacity.
+    /// call this inside [super::super::Runtime::block_on]. the ordinary
+    /// single-packet API uses readiness and has no provided-buffer pool.
+    ///
+    /// ```no_run
+    /// use std::num::NonZeroU16;
+    /// use stellio::{Runtime, net::{Transmit, UdpSocket}};
+    /// # fn receive_once() -> std::io::Result<()> {
+    /// Runtime::new()?.block_on(async {
+    ///     let socket = UdpSocket::bind("[::]:4433".parse().unwrap())?;
+    ///     let mut listener = socket.into_multishot(32, 65536)?;
+    ///     listener.set_recv_metadata(true)?;
+    ///     listener.set_gro(true)?;
+    ///     let mut frames = Vec::with_capacity(16);
+    ///     listener.recv_batch(&mut frames).await?;
+    ///     // skip truncated frames. send aggregated replies with the
+    ///     // same segment boundaries, including a short final segment.
+    ///     let replies: Vec<_> = frames.iter().filter(|f| !f.truncated).map(|f| {
+    ///         Transmit {
+    ///             peer: Some(f.peer),
+    ///             payload: f.payload(),
+    ///             segment_size: if f.stride < f.payload().len() {
+    ///                 NonZeroU16::new(f.stride as u16)
+    ///             } else { None },
+    ///         }
+    ///     }).collect();
+    ///     let mut pending = replies.as_slice();
+    ///     while !pending.is_empty() {
+    ///         let sent = listener.send_batch(pending).await?;
+    ///         pending = &pending[sent..];
+    ///     }
+    ///     frames.clear(); // return the buffers before the next batch
+    ///     listener.close().await;
+    ///     Ok::<_, std::io::Error>(())
+    /// })?
+    /// # }
+    /// ```
     pub fn into_multishot(self, count: u16, payload: usize) -> io::Result<MultishotUdp> {
         let receiver = UdpReceiver::new(self.0.clone(), count, payload)?;
         Ok(MultishotUdp { receiver, socket: self })

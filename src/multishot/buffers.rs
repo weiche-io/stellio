@@ -150,9 +150,25 @@ mod tests {
             // an uneven worker still needs two independent windows for its first pair.
             assert_eq!(buffers.groups, 2 * capacity.div_ceil(8));
         }
-        let full = Buffers::new(1024)?;
+        let mut full = Buffers::new(1024)?;
         // guard against restoring a full burst window per direction at startup.
         assert_eq!((full.groups, full.mapping.len), (256, 41 << 20));
+        let ring = IoUring::<io_uring::squeue::Entry>::builder()
+            .setup_single_issuer()
+            .setup_defer_taskrun()
+            .build(16)?;
+        full.attach(&ring)?;
+        // verify the actual kernel registrations at both ends of the pool.
+        for id in 0..full.groups {
+            assert_eq!(full.finish(&ring, id, false)?, COUNT as u16);
+        }
+        assert_eq!(
+            ring.submitter()
+                .register_buf_ring_head(256)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOENT)
+        );
         Ok(())
     }
 

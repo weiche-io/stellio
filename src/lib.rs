@@ -26,6 +26,16 @@
 //! resident drivers across a group of workers at startup. inspect the actual
 //! driver and any setup failure through [issuer].
 //!
+//! each TCP multishot direction starts with a private 4 KiB receive. once
+//! a full read has been sent, it can borrow one of two burst windows per
+//! eight relay slots (rounded up). each window has eight 16 KiB buffers
+//! and a 4 KiB descriptor page. the window stays exclusive through relay
+//! retirement. when all windows are in use, direct reads keep progressing.
+//!
+//! for UDP listeners, [net::UdpSocket::into_multishot] opts into batched
+//! recvmsg on the same ring. [net::PollSocket::udp_receiver] lets a
+//! protocol adapter keep its existing socket configuration and sender.
+//!
 //! the BPF driver targets linux 7.3 with BTF and CONFIG_IO_URING_BPF_OPS.
 //! both drivers build with clang's BPF target, linux headers, libbpf,
 //! libelf and zlib. on NixOS use `nix-shell --run 'cargo test'`.
