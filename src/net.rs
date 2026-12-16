@@ -1,9 +1,9 @@
-//! nonblocking TCP and UDP on the current worker. only readiness waits enter the ring.
+//! nonblocking TCP and UDP on the current worker, including multishot recvmsg.
 //! a pending operation never lends a caller's slice to the kernel.
 mod poll;
 mod udp;
 pub use self::poll::PollSocket;
-pub use self::udp::UdpSocket;
+pub use self::udp::{Datagram, MultishotUdp, UdpSocket};
 
 use std::io::{self, Read, Write};
 use std::net::{self, Shutdown, SocketAddr};

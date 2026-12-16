@@ -1,9 +1,15 @@
-//! local datagram sockets with one nonblocking syscall per message.
+//! local UDP with optional multishot reception on the worker ring.
+mod receive;
+pub use receive::Datagram;
+
+use super::super::runtime::datagram::Receiver;
 use std::cell::Cell;
+use std::future::poll_fn;
 use std::io;
 use std::net::{self, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
 use std::rc::Rc;
+use std::task::{Context, Poll, ready};
 
 use futures_channel::oneshot;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -83,5 +89,81 @@ impl UdpSocket {
             drop(self);
             let _ = rx.await;
         }
+    }
+}
+
+/// an exclusive multishot receiver bound to the current worker. cancelling
+/// a receive future leaves the stream and queued datagrams intact. dropping
+/// the socket cancels the stream and discards its unread queue.
+pub struct MultishotUdp {
+    receiver: Receiver,
+    socket: UdpSocket,
+    deferred: Option<io::Error>,
+}
+
+impl UdpSocket {
+    /// register a private pool on the current worker. choose a power of two
+    /// from 1 to 64 buffers and 1 to 65536 payload bytes each. large frames
+    /// need room for every coalesced segment when UDP_GRO is enabled.
+    pub fn into_multishot(self, count: u16, payload: usize) -> io::Result<MultishotUdp> {
+        let receiver = Receiver::new(self.0.clone(), count, payload)?;
+        Ok(MultishotUdp { receiver, socket: self, deferred: None })
+    }
+}
+
+impl MultishotUdp {
+    /// return the listener address, including an automatically allocated port.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.socket.local_addr()
+    }
+
+    /// poll one selected buffer. release at least one credit before waiting
+    /// for more packets when all buffers are held by the application.
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Datagram>> {
+        if let Some(error) = self.deferred.take() {
+            return Poll::Ready(Err(error));
+        }
+        Poll::Ready(Datagram::decode(ready!(self.receiver.poll(cx))?))
+    }
+
+    /// wait for a packet or GRO frame. empty datagrams are valid.
+    pub async fn recv(&mut self) -> io::Result<Datagram> {
+        poll_fn(|cx| self.poll_recv(cx)).await
+    }
+
+    /// append up to sixteen queued frames, waiting only for the first one.
+    /// after a partial batch, the next receive reports any deferred error.
+    pub async fn recv_batch(&mut self, output: &mut Vec<Datagram>) -> io::Result<usize> {
+        poll_fn(|cx| {
+            let start = output.len();
+            for _ in 0..16 {
+                match self.poll_recv(cx) {
+                    Poll::Ready(Ok(packet)) => output.push(packet),
+                    Poll::Ready(Err(e)) if output.len() == start => {
+                        return Poll::Ready(Err(e));
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.deferred = Some(e);
+                        break;
+                    }
+                    Poll::Pending if output.len() == start => return Poll::Pending,
+                    Poll::Pending => break,
+                }
+            }
+            Poll::Ready(Ok(output.len() - start))
+        })
+        .await
+    }
+
+    /// send a reply without competing with the stream for receives.
+    pub async fn send_to(&self, buf: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        self.socket.send_to(buf, peer).await
+    }
+
+    /// drain the original recvmsg CQE before allowing port reuse.
+    /// datagrams already returned to the application stay readable.
+    pub async fn close(self) {
+        drop(self.receiver);
+        self.socket.close().await;
     }
 }
