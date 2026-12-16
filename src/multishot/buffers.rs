@@ -12,16 +12,23 @@ pub const COUNT: usize = 8;
 const SIZE: usize = 16384;
 const STRIDE: usize = 4096;
 const GROUP: usize = STRIDE + COUNT * SIZE;
+const DIRECT: usize = 4096;
+
+// reserve two burst windows per eight duplex slots, even on uneven workers.
+pub const fn groups(capacity: usize) -> usize {
+    2 * capacity.div_ceil(8)
+}
 
 pub struct Buffers {
     base: NonNull<u8>,
-    groups: usize,
+    pub groups: usize,
+    len: usize,
 }
 
 impl Drop for Buffers {
     fn drop(&mut self) {
         // the owner retires the ring before releasing its private mapping.
-        unsafe { libc::munmap(self.base.as_ptr().cast(), self.groups * GROUP) };
+        unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
     }
 }
 
@@ -36,7 +43,8 @@ fn register<T>(fd: &impl AsRawFd, op: Register, arg: &mut T) -> io::Result<()> {
 
 impl Buffers {
     pub fn new(capacity: usize) -> io::Result<Self> {
-        let groups = 2 * capacity;
+        let groups = groups(capacity);
+        let len = groups * GROUP + 2 * capacity * DIRECT;
         // both groups must begin on page boundaries.
         if unsafe { libc::sysconf(libc::_SC_PAGESIZE) } != STRIDE as libc::c_long {
             return Err(io::Error::other("multishot requires 4 KiB pages"));
@@ -45,7 +53,7 @@ impl Buffers {
         let mapping = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
-                groups * GROUP,
+                len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
@@ -59,7 +67,13 @@ impl Buffers {
         Ok(Self {
             base: NonNull::new(mapping.cast()).unwrap(),
             groups,
+            len,
         })
+    }
+
+    // a lane without a lease can always make progress in its own page.
+    pub fn direct(&self, lane: usize) -> u64 {
+        self.base.as_ptr() as u64 + (self.groups * GROUP + lane * DIRECT) as u64
     }
 
     pub fn payload(&self, id: usize) -> u64 {

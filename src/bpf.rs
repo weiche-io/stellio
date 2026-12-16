@@ -87,7 +87,12 @@ impl<T> Drop for Ring<T> {
 
 impl<T> Ring<T> {
     /// the object must have the shared loop ABI and a plain-data .bss of type T.
-    pub unsafe fn load(elf: &'static [u8], depth: u32, slots: u32) -> io::Result<Self> {
+    pub unsafe fn load(
+        elf: &'static [u8],
+        depth: u32,
+        slots: u32,
+        groups: u32,
+    ) -> io::Result<Self> {
         // the setup ABI requires every reserved field to be zero.
         let mut p: uring::io_uring_params = unsafe { std::mem::zeroed() };
         p.flags = uring::IORING_SETUP_SINGLE_ISSUER
@@ -107,14 +112,19 @@ impl<T> Ring<T> {
         })?);
         let ops = object.map(c"ops")?;
         let registration = object.data::<Ops>(ops)?;
-        let offsets = object.data::<[u32; 5]>(object.map(c".rodata")?)?;
+        let offsets = object.data::<[u32; 6]>(object.map(c".rodata")?)?;
         // before load, these two initial values are exclusively ours.
         let cq = p.cq_off;
         unsafe {
             (*registration.as_ptr()).ring_fd = raw as u32;
-            offsets
-                .as_ptr()
-                .write([cq.head, cq.tail, cq.cqes, p.cq_entries - 1, slots]);
+            offsets.as_ptr().write([
+                cq.head,
+                cq.tail,
+                cq.cqes,
+                p.cq_entries - 1,
+                slots,
+                groups,
+            ]);
         }
         let ret = unsafe { bpf::bpf_object__load(object.0.as_ptr()) };
         // a failed verifier or permission check leaves the maps unusable.
@@ -170,7 +180,9 @@ pub struct Bpf(Ring<State>);
 impl Bpf {
     pub fn new() -> io::Result<Self> {
         // the state mirrors the flow scheduler, with at most two live branches per slot.
-        unsafe { Ring::load(OBJECT, 2 * MAX_RELAYS as u32, MAX_RELAYS as u32).map(Self) }
+        unsafe {
+            Ring::load(OBJECT, 2 * MAX_RELAYS as u32, MAX_RELAYS as u32, 0).map(Self)
+        }
     }
 }
 

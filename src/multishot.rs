@@ -13,13 +13,13 @@ const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/multishot.bpf.o"
 /// buffer ownership and backpressure in one direction of a TCP relay.
 #[derive(Debug)]
 pub struct BufferStats {
-    /// number of multishot recv submissions, including rearms.
+    /// receive submissions, including direct reads and multishot rearms.
     pub shots: u64,
-    /// positive receive CQEs with a selected buffer.
+    /// positive receive CQEs across both tiers.
     pub received: u64,
     /// buffers returned after their final send CQE.
     pub recycled: u64,
-    /// remaining descriptors measured against the kernel's buffer head.
+    /// free credits at retirement. one for a direct lane, eight after promotion.
     pub available: u16,
     /// requests terminated by ENOBUFS.
     pub starved: u64,
@@ -30,9 +30,16 @@ pub struct BufferStats {
 // mapping outside enter. both data pointers refer to the owned allocation.
 #[repr(C)]
 #[derive(Default)]
-struct Lane {
+struct Window {
     data: u64,
-    start: u64,
+    group: u32,
+    cursor: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Lane {
+    window: Window,
     bytes: u64,
     received: u64,
     recycled: u64,
@@ -69,6 +76,20 @@ struct State {
     goal: u32,
     fatal: i32,
     control: super::Control,
+    free: [Window; buffers::groups(MAX_RELAYS)],
+    count: u32,
+}
+
+impl State {
+    fn release(&mut self, buffers: &Buffers, id: usize) {
+        self.free[self.count as usize] = Window {
+            data: buffers.payload(id),
+            // zero denotes a private direct receive in the BPF loop.
+            group: id as u32 + 1,
+            cursor: buffers.cursor(id).into(),
+        };
+        self.count += 1;
+    }
 }
 
 pub struct Multishot {
@@ -98,8 +119,18 @@ impl Multishot {
         let mut buffers = Buffers::new(capacity)?;
         // the state mirrors the scheduler map. the CQ has room for all buffers,
         // terminal receives, outstanding sends and targeted cancellations.
-        let ring = unsafe { Ring::load(OBJECT, 16 * capacity as u32, capacity as u32)? };
+        let mut ring = unsafe {
+            Ring::<State>::load(
+                OBJECT,
+                16 * capacity as u32,
+                capacity as u32,
+                buffers.groups as u32,
+            )?
+        };
         buffers.attach(ring.fd())?;
+        for id in 0..buffers.groups {
+            ring.state().release(&buffers, id);
+        }
         Ok(Self { ring, buffers: Some(buffers), capacity })
     }
 
@@ -111,16 +142,13 @@ impl Multishot {
         for (id, (from, to)) in
             [(client, upstream), (upstream, client)].into_iter().enumerate()
         {
-            let group = 2 * slot + id;
-            // group positions survive slot reuse, including after a reset.
-            let cursor = buffers.cursor(group) as u64;
             transfer.lanes[id] = Lane {
                 from: from.as_raw_fd(),
                 to: to.as_raw_fd(),
-                data: buffers.payload(group),
-                received: cursor,
-                start: cursor,
-                recycled: cursor,
+                window: Window {
+                    data: buffers.direct(2 * slot + id),
+                    ..Window::default()
+                },
                 ..Lane::default()
             };
         }
@@ -175,10 +203,17 @@ impl Multishot {
         let slot = state.done[state.completed as usize] as usize;
         let failed = state.slots[slot].error < 0;
         let buffers = self.buffers.as_mut().unwrap();
-        let available = [
-            buffers.finish(self.ring.fd(), slot * 2, failed)?,
-            buffers.finish(self.ring.fd(), slot * 2 + 1, failed)?,
-        ];
+        let groups = state.slots[slot].lanes.each_ref().map(|p| p.window.group);
+        for group in groups {
+            if group != 0 {
+                let id = group as usize - 1;
+                // never hand a group to another lane with a missing credit.
+                if buffers.finish(self.ring.fd(), id, failed)? != COUNT as u16 {
+                    return Err(io::Error::other("incomplete multishot drain"));
+                }
+                self.ring.state().release(buffers, id);
+            }
+        }
         let transfer = &self.ring.state().slots[slot];
         // only this pair was cancelled. all of its selected buffers are free.
         if failed {
@@ -187,17 +222,14 @@ impl Multishot {
         let stats = |id: usize| -> io::Result<BufferStats> {
             let lane = &transfer.lanes[id];
             // never reuse a ring with a missing FIN or a lost buffer credit.
-            if lane.done == 0
-                || lane.received != lane.recycled
-                || available[id] != COUNT as u16
-            {
+            if lane.done == 0 || lane.received != lane.recycled {
                 return Err(io::Error::other("incomplete multishot drain"));
             }
             Ok(BufferStats {
                 shots: lane.shots,
-                received: lane.received - lane.start,
-                recycled: lane.recycled - lane.start,
-                available: available[id],
+                received: lane.received,
+                recycled: lane.recycled,
+                available: if groups[id] == 0 { 1 } else { COUNT as u16 },
                 starved: lane.starved,
                 short_sends: lane.short_sends,
             })

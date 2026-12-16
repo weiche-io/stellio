@@ -2,7 +2,7 @@
 #include <assert.h>
 
 /* call the actual step against a four-entry SQ and synthetic completions */
-const volatile struct layout cq = { 0, 4, 8, 3, 2 };
+const volatile struct layout cq = { 0, 4, 8, 3, 2, 4 };
 static struct {
 	__u32 head, tail;
 	struct io_uring_cqe entries[4];
@@ -52,7 +52,9 @@ static void start(void)
 	pool = (struct scheduler){ .queued = 1, .goal = 1 };
 	up.from = 10;
 	up.to = 20;
-	up.data = 0x100000;
+	up.window.data = 0x100000;
+	up.window.group = 1;
+	relay.lanes[1].window.group = 2;
 	tail0 = COUNT;
 	ring.head = ring.tail = 0xfffffffe;
 	/* seed independent multishots for both directions */
@@ -77,14 +79,14 @@ int main(void)
 	start();
 	/* a short send must retain the slot and resume at the unsent byte */
 	assert(!post(RX, 10, MORE | BID(0)));
-	assert(sq[0].opcode == IORING_OP_SEND && sq[0].addr == up.data);
+	assert(sq[0].opcode == IORING_OP_SEND && sq[0].addr == up.window.data);
 	assert(!post(RX, 7, MORE | BID(1)) && !submitted);
 	assert(!post(TX, 3, 0) && tail0 == COUNT);
-	assert(sq[0].addr == up.data + 3 && sq[0].len == 7);
+	assert(sq[0].addr == up.window.data + 3 && sq[0].len == 7);
 	/* FIN may arrive before the queue drains. propagate it only afterwards. */
 	assert(!post(RX, 0, 0) && !submitted);
 	assert(!post(TX, 7, 0) && tail0 == COUNT + 1);
-	assert(sq[0].addr == up.data + SIZE && sq[0].len == 7);
+	assert(sq[0].addr == up.window.data + SIZE && sq[0].len == 7);
 	assert(!post(TX, 7, 0) && tail0 == COUNT + 2 && up.bytes == 17);
 	assert(sq[0].opcode == IORING_OP_SHUTDOWN && sq[0].fd == 20);
 	assert(!post(FIN, 0, 0) && !submitted);
@@ -94,7 +96,7 @@ int main(void)
 
 	start();
 	/* cross both the descriptor mask and the 16-bit tail wrap */
-	up.received = up.recycled = 65536 - 2 * COUNT;
+	up.window.cursor = 65536 - 2 * COUNT;
 	tail0 = 65536 - COUNT;
 	for (int i = 0; i < COUNT; i++)
 		assert(!post(RX, i + 1, MORE | BID(i)));
@@ -137,6 +139,8 @@ int main(void)
 
 	start();
 	/* a reset on slot one cannot cancel or publish buffers for slot zero */
+	pool.slots[1].lanes[0].window.group = 3;
+	pool.slots[1].lanes[1].window.group = 4;
 	pool.start[0] = 1;
 	pool.queued = 1;
 	pool.goal = 2;

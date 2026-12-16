@@ -21,7 +21,7 @@ extern int bpf_io_uring_submit_sqes(struct iou_ctx *, __u32) __ksym;
 
 /* filled from io_uring_setup before verification */
 const volatile struct layout {
-	__u32 head, tail, cqes, mask, slots;
+	__u32 head, tail, cqes, mask, slots, groups;
 } cq;
 
 /* two one-shot polls let Rust interrupt either relay loop. tags are
