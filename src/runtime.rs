@@ -241,14 +241,7 @@ impl Runtime {
             for &packet in
                 &self.clock.control.packets[..self.clock.control.received as usize]
             {
-                let wake = {
-                    let mut pool = local.pool.borrow_mut();
-                    let (fd, streams) = pool.udp()?;
-                    streams.finish(fd, packet)?
-                };
-                if let Some(waker) = wake {
-                    waker.wake();
-                }
+                local.receive(packet)?;
             }
             let (wake, retired) = local.waits.borrow_mut().finish(&self.clock.control)?;
             drop(retired);

@@ -171,6 +171,15 @@ fn protocol_socket_keeps_its_guard() -> io::Result<()> {
     use std::os::fd::{AsRawFd, RawFd};
     use stellio::net::PollSocket;
     struct Bound(std::net::UdpSocket, futures_channel::oneshot::Sender<()>);
+    impl Drop for Bound {
+        fn drop(&mut self) {
+            // a protocol guard may touch the same issuer during retirement.
+            let _next = UdpSocket::bind((V6, 0).into())
+                .unwrap()
+                .into_multishot(2, 512)
+                .unwrap();
+        }
+    }
     impl AsRawFd for Bound {
         fn as_raw_fd(&self) -> RawFd {
             self.0.as_raw_fd()

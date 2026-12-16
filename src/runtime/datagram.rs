@@ -67,11 +67,11 @@ impl Streams {
         (self.armed != 0, !self.pending.is_empty())
     }
 
-    pub fn finish(
+    fn finish(
         &mut self,
         fd: BorrowedFd<'_>,
         cqe: Packet,
-    ) -> io::Result<Option<Waker>> {
+    ) -> io::Result<(Option<Waker>, Option<Entry>)> {
         // a terminal completion is the only point at which the group can move.
         let entry = self
             .live
@@ -83,10 +83,8 @@ impl Streams {
         }
         if entry.state == State::Closing {
             // ignore racing packets. the entire group is about to retire.
-            if terminal {
-                self.remove(fd, cqe.tag)?;
-            }
-            return Ok(None);
+            let retired = terminal.then(|| self.remove(fd, cqe.tag));
+            return Ok((None, retired));
         }
         if terminal {
             entry.state = State::Idle;
@@ -102,14 +100,16 @@ impl Streams {
         } else if cqe.result != -libc::ENOBUFS {
             entry.ready.push_back(Err(io::Error::from_raw_os_error(-cqe.result)));
         }
-        Ok(entry.waker.take())
+        Ok((entry.waker.take(), None))
     }
 
-    fn remove(&mut self, fd: BorrowedFd<'_>, tag: u64) -> io::Result<()> {
+    fn remove(&mut self, fd: BorrowedFd<'_>, tag: u64) -> Entry {
         let entry = self.live.remove(&tag).unwrap();
-        entry.buffers.detach(fd)?;
-        self.free.push(entry.buffers.group);
-        Ok(())
+        // a failed detach must not recycle a still registered group id.
+        if entry.buffers.detach(fd).is_ok() {
+            self.free.push(entry.buffers.group);
+        }
+        entry
     }
 
     pub fn quiesce(&self, fd: BorrowedFd<'_>) {
@@ -121,6 +121,22 @@ impl Streams {
                 std::mem::forget(entry.buffers.clone());
             }
         }
+    }
+}
+
+impl Local {
+    pub fn receive(&self, packet: Packet) -> io::Result<()> {
+        let (wake, retired) = {
+            let mut pool = self.pool.borrow_mut();
+            let (fd, streams) = pool.udp()?;
+            streams.finish(fd, packet)?
+        };
+        // a protocol socket's guard can start or drop other registrations.
+        drop(retired);
+        if let Some(waker) = wake {
+            waker.wake();
+        }
+        Ok(())
     }
 }
 
@@ -193,9 +209,10 @@ impl Drop for Receiver {
             entry.state = State::Closing;
             streams.pending.push_back(self.tag);
         } else {
-            // no request can still select from this group. a failed detach
-            // keeps its id out of circulation until the ring retires.
-            let _ = streams.remove(fd, self.tag);
+            // release the issuer borrow before the application guard.
+            let retired = streams.remove(fd, self.tag);
+            drop(pool);
+            drop(retired);
         }
     }
 }
