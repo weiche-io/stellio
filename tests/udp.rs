@@ -79,3 +79,88 @@ fn close_armed_listener() -> io::Result<()> {
         Ok::<_, io::Error>(())
     }))??
 }
+
+#[test]
+fn segmented_batches_and_metadata() -> io::Result<()> {
+    use std::num::NonZeroU16;
+    use stellio::net::Transmit;
+    Runtime::with_capacity(3)?.block_on(timeout(Duration::from_secs(5), async {
+        let mut server =
+            UdpSocket::bind("[::]:0".parse().unwrap())?.into_multishot(8, 65536)?;
+        server.set_recv_metadata(true)?;
+        for ip in [V4, V6] {
+            let addr = SocketAddr::new(ip, server.local_addr()?.port());
+            let client = UdpSocket::bind((ip, 0).into())?;
+            client.connect(addr)?;
+            let frame: Vec<u8> = (0..2500).map(|i| (i / 1000) as u8).collect();
+            let batch = [
+                Transmit {
+                    peer: None,
+                    payload: &frame,
+                    segment_size: NonZeroU16::new(1000),
+                },
+                Transmit {
+                    peer: Some(addr),
+                    payload: b"plain",
+                    segment_size: None,
+                },
+                Transmit { peer: None, payload: b"", segment_size: None },
+            ];
+            for gro in [false, true] {
+                server.set_gro(gro)?;
+                // GSO and ordinary entries must not leak control data across the batch.
+                assert_eq!(client.send_batch(&batch).await?, 3);
+                for expected in frame.chunks(if gro { 65536 } else { 1000 }) {
+                    let packet = server.recv().await?;
+                    assert_eq!(packet.payload(), expected);
+                    assert_eq!(packet.stride, expected.len().min(1000));
+                    assert_eq!(packet.peer.ip().to_canonical(), ip);
+                    assert_eq!(packet.destination.map(|a| a.to_canonical()), Some(ip));
+                    assert_eq!(packet.ecn, Some(0));
+                    assert!(!packet.truncated);
+                }
+                let plain = server.recv().await?;
+                assert_eq!(plain.payload(), b"plain");
+                assert_eq!(plain.stride, 5);
+                assert!(server.recv().await?.payload().is_empty());
+                let reply = Transmit {
+                    payload: plain.payload(),
+                    peer: Some(plain.peer),
+                    segment_size: None,
+                };
+                assert_eq!(server.send_batch(&[reply]).await?, 1);
+                let mut data = [0; 5];
+                assert_eq!(client.recv(&mut data).await?, 5);
+                assert_eq!(&data, b"plain");
+            }
+        }
+        server.close().await;
+        Ok::<_, io::Error>(())
+    }))??
+}
+
+#[test]
+fn partial_batch_preserves_prefix() -> io::Result<()> {
+    use stellio::net::Transmit;
+    Runtime::with_capacity(1)?.block_on(timeout(Duration::from_secs(5), async {
+        let target = UdpSocket::bind((V6, 0).into())?;
+        let sender = UdpSocket::bind((V6, 0).into())?;
+        let entry = Transmit {
+            payload: b"x",
+            peer: Some(target.local_addr()?),
+            segment_size: None,
+        };
+        let too_long = vec![0; 65536];
+        let batch = [entry, Transmit { payload: &too_long, ..entry }];
+        // a failed suffix cannot cause a successful first packet to be resent.
+        assert_eq!(sender.send_batch(&batch).await?, 1);
+        assert_eq!(
+            sender.send_batch(&batch[1..]).await.unwrap_err().raw_os_error(),
+            Some(libc::EMSGSIZE)
+        );
+        let mut buf = [0; 1];
+        assert_eq!(target.recv(&mut buf).await?, 1);
+        assert!(timeout(SHORT, target.recv(&mut buf)).await.is_err());
+        Ok::<_, io::Error>(())
+    }))??
+}
