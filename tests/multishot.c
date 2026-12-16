@@ -76,6 +76,33 @@ static int post(unsigned tag, int res, unsigned flags)
 
 int main(void)
 {
+	/* a busy direction must not need a burst window to make progress */
+	pool = (struct scheduler){ .queued = 1, .goal = 1 };
+	up.window.data = 0x100000;
+	relay.lanes[1].window.data = 0x101000;
+	assert(!tick() && submitted == 2);
+	assert(!sq[0].flags && !sq[0].ioprio && sq[0].len == DIRECT);
+	assert(sq[0].addr == 0x100000 && sq[1].addr == 0x101000);
+	assert(!post(RX, DIRECT, 0) && sq[0].addr == 0x100000);
+	assert(!post(TX, DIRECT, 0) && sq[0].len == DIRECT && !sq[0].flags);
+
+	/* a previous owner left its cursor at bid 7. the new lane has
+	 * already sent two direct buffers when it borrows the group. */
+	pool.count = 1;
+	pool.free[0] = (struct window){ .group = 1, .cursor = 65535, .data = 0x200000 };
+	tail0 = COUNT - 1;
+	assert(!post(RX, DIRECT, 0));
+	assert(!post(TX, 1, 0) && pool.count && sq[0].addr == 0x100001);
+	assert(!post(TX, DIRECT - 1, 0) && !pool.count);
+	assert(sq[0].flags == IOSQE_BUFFER_SELECT && sq[0].buf_group == 0);
+	assert(!post(RX, 17, MORE | BID(7)) && sq[0].addr == 0x200000 + 7 * SIZE);
+	assert(!post(RX, 11, MORE | BID(0)) && !submitted);
+	assert(!post(TX, 17, 0) && sq[0].addr == 0x200000 && sq[0].len == 11);
+	assert(tail0 == COUNT && up.recycled == 3);
+	/* the opposite lane cannot steal or publish the borrowed window */
+	assert(!post(4 + RX, DIRECT, 0) && sq[0].addr == 0x101000);
+	assert(!post(4 + TX, DIRECT, 0) && !sq[0].flags && tail0 == COUNT);
+
 	start();
 	/* a short send must retain the slot and resume at the unsent byte */
 	assert(!post(RX, 10, MORE | BID(0)));

@@ -112,9 +112,9 @@ fn transfer(worker: &mut Runtime) -> io::Result<()> {
     check(&mut fast.client, 7, 8192)?;
     check(&mut fast.origin, !7, 4096)?;
     if let Some(lanes) = report.multishot {
-        // direct and promoted lanes must both retire with all credits.
+        // the first idle transfer and the short prefix leave both groups free.
         for lane in lanes {
-            assert!(matches!(lane.available, 1 | 8));
+            assert_eq!(lane.available, 8);
             assert_eq!(lane.received, lane.recycled);
         }
     }
@@ -148,4 +148,45 @@ fn check(stream: &mut TcpStream, tag: u8, len: usize) -> io::Result<()> {
     assert_eq!(bytes.len(), len);
     assert!(bytes.iter().all(|&byte| byte == tag));
     Ok(())
+}
+
+/// keep both leases in one slot, then reuse them after cancellation.
+pub fn windows() -> io::Result<()> {
+    use stellio::net::TcpStream;
+    let mut worker = Runtime::with_capacity(2)?;
+    let mut held = Pair::new()?;
+    held.client.write_all(&[1; 8192])?;
+    held.origin.write_all(&[2; 8192])?;
+    worker.block_on(timeout(Duration::from_secs(5), async {
+        let first = spawn(relay(held.down, held.up));
+        let client = TcpStream::from_std(held.client)?;
+        let origin = TcpStream::from_std(held.origin)?;
+        for (socket, tag) in [(&client, 2), (&origin, 1)] {
+            let mut data = [0; 8192];
+            socket.read_exact(&mut data).await?;
+            // both directions must have forwarded their second page before contention.
+            assert_eq!(data, [tag; 8192]);
+        }
+        for credits in [1, 8] {
+            let mut second = Pair::filled(3)?;
+            let report = relay(second.down, second.up).await?;
+            check(&mut second.client, 3, 8192)?;
+            check(&mut second.origin, !3, 4096)?;
+            if let Some(lanes) = report.multishot {
+                // while held, only private pages are free. after cancellation both
+                // groups must return with the nonzero cursors of the previous owner.
+                for lane in lanes {
+                    assert_eq!(lane.available, credits);
+                    assert_eq!(lane.received, lane.recycled);
+                }
+            }
+            if credits == 1 {
+                first.abort();
+                while stellio::issuer().pressure().running != 0 {
+                    sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+        Ok::<_, io::Error>(())
+    }))??
 }

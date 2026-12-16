@@ -180,6 +180,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_budget() -> io::Result<()> {
+        for capacity in [1, 7, 9, 128, 256, 512, 1024] {
+            let buffers = Buffers::new(capacity)?;
+            let base = buffers.base.as_ptr() as u64;
+            // neither the last leased group nor a private page may alias another tier.
+            assert_eq!(
+                buffers.payload(buffers.groups - 1) + (COUNT * SIZE) as u64,
+                buffers.direct(0)
+            );
+            assert_eq!(
+                buffers.direct(2 * capacity - 1) + DIRECT as u64,
+                base + buffers.len as u64
+            );
+            // an uneven worker still needs two independent windows for its first pair.
+            assert_eq!(buffers.groups, 2 * capacity.div_ceil(8));
+        }
+        let full = Buffers::new(1024)?;
+        // guard against restoring a full burst window per direction at startup.
+        assert_eq!((full.groups, full.len), (256, 41 << 20));
+        Ok(())
+    }
+
+    #[test]
     fn cancel_idle_receive_before_unmapping() -> io::Result<()> {
         let mut buffers = Buffers::new(1)?;
         let (_peer, socket) = UnixStream::pair()?;

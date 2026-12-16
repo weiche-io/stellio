@@ -278,3 +278,8 @@ fn setup_credit_survives_a_cancelled_socket_poll() -> io::Result<()> {
         Ok(())
     })?
 }
+
+#[test]
+fn burst_windows_survive_contention_and_cancellation() -> io::Result<()> {
+    worker::windows()
+}
