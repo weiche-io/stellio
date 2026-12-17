@@ -22,7 +22,7 @@
 //! ```
 //!
 //! [Runtime::new] tries BPF multishot and falls back to user-driven splice.
-//! [Runtime::with_capacity] sets the slot budget. [Runtime::worker] spreads
+//! [Runtime::with_capacity] sets the slot budget. [Runtime::for_worker] spreads
 //! resident drivers across a group of workers at startup. inspect the actual
 //! driver and any setup failure through [issuer].
 //!
@@ -58,9 +58,9 @@ use self::splice::Batch;
 use std::io;
 
 pub use self::multishot::BufferStats;
-pub use self::pool::Strategy;
+pub use self::pool::Driver;
 pub use self::runtime::{
-    Assignment, Issuer, JoinError, Pressure, Runtime, Task, Ticket, issuer, relay, spawn,
+    Admission, Issuer, JoinError, Pressure, Runtime, Task, Ticket, issuer, relay, spawn,
     time, yield_now,
 };
 /// expected loss of an established TCP peer during I/O or shutdown.

@@ -14,10 +14,10 @@ const SHORT: Duration = Duration::from_millis(4);
 #[test]
 fn receive_and_recycle() -> io::Result<()> {
     for index in [0, 1, 3] {
-        Runtime::worker(1, index, 4)?.block_on(timeout(
+        Runtime::for_worker(1, index, 4)?.block_on(timeout(
             Duration::from_secs(5),
             async {
-                eprintln!("udp driver {:?}", issuer().pressure().strategy);
+                eprintln!("udp driver {:?}", issuer().pressure().driver);
                 for ip in [V4, V6] {
                     let server = UdpSocket::bind("[::]:0".parse().unwrap())?;
                     let addr = server.local_addr()?;

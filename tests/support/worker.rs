@@ -43,22 +43,22 @@ impl Pair {
 
 pub fn exercise() -> io::Result<()> {
     for index in [0, 1, 3] {
-        let mut worker = Runtime::worker(2, index, 4)?;
+        let mut worker = Runtime::for_worker(2, index, 4)?;
         worker.block_on(async {
             let issuer = stellio::issuer();
             let pressure = issuer.pressure();
             eprintln!(
                 "worker {index} {:?} setup {:?}",
-                pressure.strategy,
+                pressure.driver,
                 issuer.setup_error()
             );
             // unavailable BPF drivers must report a working splice fallback.
             let expected = match (index, pressure.fallback) {
-                (0, false) => stellio::Strategy::Multishot,
-                (1, false) => stellio::Strategy::BpfSplice,
-                _ => stellio::Strategy::Splice,
+                (0, false) => stellio::Driver::Multishot,
+                (1, false) => stellio::Driver::BpfSplice,
+                _ => stellio::Driver::Splice,
             };
-            assert_eq!(pressure.strategy, expected);
+            assert_eq!(pressure.driver, expected);
             assert_eq!(pressure.fallback, issuer.setup_error().is_some());
         })?;
         transfer(&mut worker)?;

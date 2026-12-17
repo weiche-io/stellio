@@ -8,15 +8,25 @@ use super::{
     splice::Batch, user::User,
 };
 
-/// resident relay driver selected when a worker starts.
+/// the TCP relay driver selected at worker startup. inspect [super::Pressure::driver]
+/// to see which one is running after any fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Strategy {
+pub enum Driver {
+    /// user-space `io_uring` splice loop.
     Splice,
+    /// BPF-driven `io_uring` splice loop.
     BpfSplice,
+    /// use BPF to drive receives and sends with a pool of provided buffer rings.
+    ///
+    /// each direction starts with a private 4 KiB receive. after forwarding a
+    /// full read it can borrow a ring until the relay retires. the worker has
+    /// two rings per eight relay slots (rounded up), each with eight 16 KiB
+    /// buffers and a 4 KiB descriptor page. when all rings are busy, other
+    /// directions keep using their private buffers.
     Multishot,
 }
 
-enum Driver {
+enum Backend {
     Splice(Box<dyn Scheduler>, u32),
     Multishot(Multishot),
 }
@@ -30,39 +40,39 @@ struct Pending {
 
 pub struct Pool {
     // retire the ring before releasing descriptors on early exit.
-    driver: Option<Driver>,
+    backend: Option<Backend>,
     pub streams: Streams,
     slots: Vec<Option<Pending>>,
     free: Vec<usize>,
     enters: u64,
-    pub strategy: Strategy,
+    pub driver: Driver,
 }
 
 impl Pool {
-    pub fn new(strategy: Strategy, capacity: usize) -> io::Result<Self> {
+    pub fn new(driver: Driver, capacity: usize) -> io::Result<Self> {
         // the shared tag and group tables have exactly MAX_RELAYS slots.
         if !(1..=MAX_RELAYS).contains(&capacity) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let driver = match strategy {
-            Strategy::Splice => Driver::Splice(Box::new(User::new()?), 4096),
-            Strategy::BpfSplice => Driver::Splice(Box::new(Bpf::new()?), 65536),
-            Strategy::Multishot => Driver::Multishot(Multishot::new(capacity)?),
+        let backend = match driver {
+            Driver::Splice => Backend::Splice(Box::new(User::new()?), 4096),
+            Driver::BpfSplice => Backend::Splice(Box::new(Bpf::new()?), 65536),
+            Driver::Multishot => Backend::Multishot(Multishot::new(capacity)?),
         };
         Ok(Self {
-            driver: Some(driver),
+            backend: Some(backend),
             streams: Streams::default(),
             slots: (0..capacity).map(|_| None).collect(),
             free: (0..capacity).rev().collect(),
             enters: 0,
-            strategy,
+            driver,
         })
     }
 
     pub fn udp(&mut self) -> io::Result<(std::os::fd::BorrowedFd<'_>, &mut Streams)> {
-        let fd = match &self.driver {
-            Some(Driver::Splice(driver, _)) => driver.fd(),
-            Some(Driver::Multishot(driver)) => driver.fd(),
+        let fd = match &self.backend {
+            Some(Backend::Splice(driver, _)) => driver.fd(),
+            Some(Backend::Multishot(driver)) => driver.fd(),
             None => return Err(io::Error::other("ring retired")),
         };
         Ok((fd, &mut self.streams))
@@ -72,12 +82,12 @@ impl Pool {
         if let Ok((fd, streams)) = self.udp() {
             streams.quiesce(fd);
         }
-        self.driver = None;
+        self.backend = None;
     }
 
-    fn driver(&mut self) -> io::Result<&mut Driver> {
+    fn backend(&mut self) -> io::Result<&mut Backend> {
         // never re-enter a ring with an unknown submission state.
-        self.driver.as_mut().ok_or_else(|| io::Error::other("ring retired"))
+        self.backend.as_mut().ok_or_else(|| io::Error::other("ring retired"))
     }
 
     pub fn admit(
@@ -88,12 +98,12 @@ impl Pool {
     ) -> io::Result<usize> {
         // do not change socket flags or touch a live buffer group on overflow.
         let id = *self.free.last().ok_or(io::ErrorKind::WouldBlock)?;
-        let pipes = match self.driver()? {
-            Driver::Multishot(driver) => {
+        let pipes = match self.backend()? {
+            Backend::Multishot(driver) => {
                 driver.schedule(id, &client, &upstream);
                 None
             }
-            Driver::Splice(driver, window) => {
+            Backend::Splice(driver, window) => {
                 let (batch, pipes) = Batch::new(&client, &upstream, *window)?;
                 driver.schedule(id, batch);
                 Some(pipes)
@@ -114,9 +124,9 @@ impl Pool {
     }
 
     pub fn progress(&mut self, id: usize) -> io::Result<RelayProgress> {
-        Ok(match self.driver()? {
-            Driver::Splice(driver, _) => driver.progress(id),
-            Driver::Multishot(driver) => driver.progress(id),
+        Ok(match self.backend()? {
+            Backend::Splice(driver, _) => driver.progress(id),
+            Backend::Multishot(driver) => driver.progress(id),
         })
     }
 
@@ -145,21 +155,21 @@ impl Pool {
         &mut self,
         control: &mut Control,
     ) -> io::Result<Option<(u64, io::Result<Relay>)>> {
-        let (enters, completed) = match self.driver()? {
-            Driver::Splice(driver, _) => driver.turn(control)?,
-            Driver::Multishot(driver) => driver.turn(control)?,
+        let (enters, completed) = match self.backend()? {
+            Backend::Splice(driver, _) => driver.turn(control)?,
+            Backend::Multishot(driver) => driver.turn(control)?,
         };
         self.enters += enters;
         // control wakes and budget exits do not release a relay.
         if !completed {
             return Ok(None);
         }
-        let (id, report) = match self.driver()? {
-            Driver::Splice(driver, _) => {
+        let (id, report) = match self.backend()? {
+            Backend::Splice(driver, _) => {
                 let (id, batch) = driver.pop();
                 (id, batch.report())
             }
-            Driver::Multishot(driver) => driver.pop()?,
+            Backend::Multishot(driver) => driver.pop()?,
         };
         let pending = self.slots[id].take().unwrap();
         self.free.push(id);

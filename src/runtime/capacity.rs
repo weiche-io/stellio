@@ -1,6 +1,6 @@
 //! one shared reservation ledger per issuer. a reservation covers handoff,
 //! upstream setup and kernel drain. telemetry never changes its hard limit.
-use super::{super::Strategy, pressure::Sample};
+use super::{super::Driver, pressure::Sample};
 use std::collections::BTreeMap;
 use std::sync::{
     Arc, Mutex,
@@ -17,7 +17,7 @@ pub struct Issuer(Arc<State>);
 
 struct State {
     capacity: usize,
-    strategy: Strategy,
+    driver: Driver,
     setup_error: Option<std::io::Error>,
     // the low half counts both reservations and unreaped physical slots.
     ledger: AtomicUsize,
@@ -58,7 +58,7 @@ pub struct Pressure {
     /// cumulative lower bound on waiting across turn boundaries.
     pub queue_wait_floor_ns: u64,
     /// actual resident driver and initial tuning.
-    pub strategy: Strategy,
+    pub driver: Driver,
     /// the preferred driver failed during setup.
     pub fallback: bool,
 }
@@ -103,12 +103,12 @@ pub fn issuer() -> Issuer {
 impl Issuer {
     pub(super) fn new(
         capacity: usize,
-        strategy: Strategy,
+        driver: Driver,
         setup_error: Option<std::io::Error>,
     ) -> Self {
         Self(Arc::new(State {
             capacity,
-            strategy,
+            driver,
             setup_error,
             ledger: AtomicUsize::new(capacity << SHIFT),
             running: 0.into(),
@@ -150,7 +150,7 @@ impl Issuer {
             carried_cqes: sample.carried,
             twice_cqes: sample.twice,
             queue_wait_floor_ns: sample.floor_ns,
-            strategy: s.strategy,
+            driver: s.driver,
             fallback: s.setup_error.is_some(),
         }
     }

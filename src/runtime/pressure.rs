@@ -123,7 +123,7 @@ impl Monitor {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Strategy;
+    use super::super::Driver;
     use super::*;
 
     #[test]
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn slow_polls_cannot_change_or_reopen_the_ledger() {
-        let issuer = Issuer::new(4, Strategy::Splice, None);
+        let issuer = Issuer::new(4, Driver::Splice, None);
         let mut m = Monitor::default();
         for _ in 0..4 {
             // even consecutive delays with queued work are purely observational.

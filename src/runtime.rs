@@ -11,7 +11,7 @@ mod relay;
 mod task;
 pub mod time;
 
-pub use self::relay::{Assignment, relay};
+pub use self::relay::{Admission, relay};
 pub use self::task::{JoinError, Task, spawn, yield_now};
 
 use std::cell::{Cell, RefCell};
@@ -26,7 +26,7 @@ use std::time::Instant;
 use self::notify::{Clock, Ready};
 use self::relay::Completion;
 use self::task::Runnable;
-use super::{MAX_RELAYS, Strategy, pool::Pool};
+use super::{Driver, MAX_RELAYS, pool::Pool};
 
 thread_local! {
     static CURRENT: RefCell<Weak<Local>> = const { RefCell::new(Weak::new()) };
@@ -120,19 +120,27 @@ impl Drop for Runtime {
 }
 
 impl Runtime {
-    /// choose the resident data path once at worker creation.
+    /// create a runtime with the default relay capacity ([MAX_RELAYS]).
+    /// prefers [Driver::Multishot] and falls back to [Driver::Splice] if
+    /// BPF `io_uring` ops are unavailable.
     pub fn new() -> io::Result<Self> {
         Self::with_capacity(MAX_RELAYS)
     }
 
-    /// limit concurrent transfers without choosing a particular driver.
+    /// create a runtime with a custom maximum number of concurrent relays.
+    /// `capacity` must be between one and [MAX_RELAYS], inclusive.
     pub fn with_capacity(capacity: usize) -> io::Result<Self> {
         Self::build(capacity, None)
     }
 
-    /// spread resident drivers across a group of peers at startup.
-    pub fn worker(capacity: usize, index: usize, workers: usize) -> io::Result<Self> {
-        // an out-of-range issuer would publish a role for the wrong slot.
+    /// create a runtime as worker `index` in a pool of `workers`, spreading
+    /// backend drivers across workers at startup.
+    ///
+    /// call this once on each worker thread with a zero-based index less than
+    /// `workers`. the caller creates the threads. each worker has its own
+    /// `capacity` as in [Self::with_capacity].
+    pub fn for_worker(capacity: usize, index: usize, workers: usize) -> io::Result<Self> {
+        // an out-of-range index would publish a role for the wrong slot.
         if index >= workers {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -140,17 +148,17 @@ impl Runtime {
     }
 
     fn build(capacity: usize, index: Option<usize>) -> io::Result<Self> {
-        let fallback = Strategy::Splice;
-        let strategy = match index.map(|i| i % 4) {
-            None | Some(0 | 2) => Strategy::Multishot,
-            Some(1) => Strategy::BpfSplice,
+        let fallback = Driver::Splice;
+        let driver = match index.map(|i| i % 4) {
+            None | Some(0 | 2) => Driver::Multishot,
+            Some(1) => Driver::BpfSplice,
             _ => fallback,
         };
-        let (pool, setup_error) = match Pool::new(strategy, capacity) {
-            Err(e) if strategy != fallback => (Pool::new(fallback, capacity)?, Some(e)),
+        let (pool, setup_error) = match Pool::new(driver, capacity) {
+            Err(e) if driver != fallback => (Pool::new(fallback, capacity)?, Some(e)),
             other => (other?, None),
         };
-        let issuer = Issuer::new(capacity, pool.strategy, setup_error);
+        let issuer = Issuer::new(capacity, pool.driver, setup_error);
         let ready = Ready::new()?;
         let clock = Clock::new(&ready)?;
         let local = Rc::new(Local {

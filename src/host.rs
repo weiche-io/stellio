@@ -1,16 +1,18 @@
-//! read the issuer's hardware once, outside the data path.
+//! inspect a worker's CPU and measure system-wide CPU activity.
 use std::{fs, io};
 
 /// cache capacity in KiB and maximum frequency in kHz for one logical CPU.
 /// zero means unavailable. use the same units when replaying remote samples.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CpuProfile {
+    /// size of the L2 cache visible to this CPU, in KiB.
     pub l2_kib: u32,
+    /// maximum CPU frequency reported by cpufreq, in kHz.
     pub max_khz: u32,
 }
 
 impl CpuProfile {
-    /// use the CPU selected for the issuer, including on hybrid systems.
+    /// read the sysfs entries for logical CPU `cpu`.
     /// virtual machines may omit either cache or frequency information.
     pub fn read(cpu: usize) -> io::Result<Self> {
         let base = std::path::PathBuf::from(format!("/sys/devices/system/cpu/cpu{cpu}"));

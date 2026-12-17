@@ -4,14 +4,16 @@ use std::rc::{Rc, Weak};
 use std::task::{Poll, Waker};
 use std::{cell::Cell, future::poll_fn, pin::pin, time::Duration};
 
-use super::super::{Relay, Strategy};
+use super::super::{Driver, Relay};
 use super::{Local, Ticket, current};
 use std::io::Result;
 
-/// actual resident strategy and number of physical relays at admission.
+/// backend driver and active relay count recorded when a relay is admitted.
 #[derive(Clone, Copy, Debug)]
-pub struct Assignment {
-    pub strategy: Strategy,
+pub struct Admission {
+    /// backend driver running on this worker.
+    pub driver: Driver,
+    /// number of active relays on the ring after admitting this one.
     pub concurrency: usize,
 }
 
@@ -80,7 +82,7 @@ async fn observe(
     client: TcpStream,
     upstream: TcpStream,
     period: Duration,
-    on_admit: impl FnOnce(Assignment),
+    on_admit: impl FnOnce(Admission),
     mut observe: impl FnMut(super::super::RelayProgress) -> bool,
 ) -> Result<Relay> {
     // a zero duration would keep polling without giving the ring a turn.
@@ -127,7 +129,7 @@ impl Ticket {
         client: super::super::net::TcpStream,
         upstream: super::super::net::TcpStream,
         period: Duration,
-        on_admit: impl FnOnce(Assignment),
+        on_admit: impl FnOnce(Admission),
         progress: impl FnMut(super::super::RelayProgress) -> bool,
     ) -> Result<Relay> {
         observe(
@@ -147,7 +149,7 @@ async fn run(
     upstream: TcpStream,
     mut reserved: Option<Ticket>,
     slot: &Cell<Option<usize>>,
-    on_admit: impl FnOnce(Assignment),
+    on_admit: impl FnOnce(Admission),
 ) -> Result<Relay> {
     let request = {
         let local = current();
@@ -173,10 +175,10 @@ async fn run(
             };
             let (client, upstream, on_admit) = sockets.take().unwrap();
             let mut ring = local.pool.borrow_mut();
-            let strategy = ring.strategy;
+            let driver = ring.driver;
             slot.set(Some(ring.admit(id, client, upstream)?));
-            let choice = Assignment {
-                strategy,
+            let choice = Admission {
+                driver,
                 concurrency: local.issuer.capacity() - ring.available(),
             };
             drop(ring);
