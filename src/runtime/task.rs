@@ -1,5 +1,7 @@
 //! only the signal crosses threads. even a detached future stays local.
 use std::cell::Cell;
+use std::error::Error;
+use std::fmt;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -8,6 +10,21 @@ use std::task::{Context, Poll, Wake, Waker};
 use futures_channel::oneshot;
 
 use super::{current, notify::Signal};
+
+/// the worker dropped a [Task] before it produced a result.
+///
+/// this happens after [Task::abort] or when the owning runtime shuts down.
+/// a panic in a task unwinds the worker's call to [super::Runtime::block_on].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JoinError;
+
+impl fmt::Display for JoinError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("task was cancelled")
+    }
+}
+
+impl Error for JoinError {}
 
 pub struct Runnable {
     future: Pin<Box<dyn Future<Output = ()>>>,
@@ -24,8 +41,10 @@ impl Runnable {
     }
 }
 
-/// dropping the handle requests cancellation. detach to let it run
-/// independently. awaiting an aborted task reports cancellation after drop.
+/// the result of a local future scheduled by [spawn].
+///
+/// await the task to get its output or a [JoinError]. dropping a pending task
+/// requests cancellation. use [Task::detach] to let it run independently.
 #[must_use = "await the task or explicitly detach it"]
 pub struct Task<T> {
     receiver: oneshot::Receiver<T>,
@@ -34,6 +53,8 @@ pub struct Task<T> {
 }
 
 impl<T> Task<T> {
+    /// request cancellation on the worker. await the task to wait for the
+    /// future to be dropped. an already completed task keeps its result.
     pub fn abort(&self) {
         if let Some(signal) = &self.signal {
             self.cancelled.set(true);
@@ -41,6 +62,8 @@ impl<T> Task<T> {
         }
     }
 
+    /// discard the result and let the worker keep polling the future.
+    /// the task still needs the runtime to be driven by [super::Runtime::block_on].
     pub fn detach(mut self) {
         self.signal = None;
     }
@@ -53,18 +76,23 @@ impl<T> Drop for Task<T> {
 }
 
 impl<T> Future for Task<T> {
-    type Output = Result<T, oneshot::Canceled>;
+    type Output = Result<T, JoinError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let result = Pin::new(&mut self.receiver).poll(cx);
         if result.is_ready() {
             self.signal = None;
         }
-        result
+        result.map_err(|_| JoinError)
     }
 }
 
-/// schedule a local future on the current worker. no Send bound is required.
+/// schedule a future on the current worker. it can capture local values such
+/// as `Rc`. keep the returned [Task] alive or call [Task::detach].
+///
+/// # panics
+///
+/// panics outside [super::Runtime::block_on].
 pub fn spawn<T: 'static>(future: impl Future<Output = T> + 'static) -> Task<T> {
     let local = current();
     let id = local.id();

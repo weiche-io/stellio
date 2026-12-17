@@ -60,8 +60,8 @@ use std::io;
 pub use self::multishot::BufferStats;
 pub use self::pool::Strategy;
 pub use self::runtime::{
-    Assignment, Issuer, Pressure, Runtime, Task, Ticket, issuer, relay, spawn, time,
-    yield_now,
+    Assignment, Issuer, JoinError, Pressure, Runtime, Task, Ticket, issuer, relay, spawn,
+    time, yield_now,
 };
 /// expected loss of an established TCP peer during I/O or shutdown.
 /// preserve the original error for callers. do not apply this classification

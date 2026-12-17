@@ -12,7 +12,7 @@ mod task;
 pub mod time;
 
 pub use self::relay::{Assignment, relay};
-pub use self::task::{Task, spawn, yield_now};
+pub use self::task::{JoinError, Task, spawn, yield_now};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};

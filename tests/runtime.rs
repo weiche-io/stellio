@@ -44,7 +44,8 @@ fn deadlines_and_cancellation() -> io::Result<()> {
         never.abort();
         stale.abort();
         // cancellation must wake tasks with neither an I/O event nor a deadline.
-        assert!(never.await.is_err() && stale.await.is_err());
+        assert_eq!(never.await, Err(stellio::JoinError));
+        assert_eq!(stale.await, Err(stellio::JoinError));
         let err = timeout(Duration::from_millis(1), pending::<()>()).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         // equal deadlines must wake both tasks, never before the requested time.
@@ -151,8 +152,8 @@ fn abort_on_worker_drop_and_reject_nested_entry() -> io::Result<()> {
         yield_now().await;
     })?;
     drop(worker);
-    // the join must resolve even when its original issuer no longer exists.
-    assert!(second.block_on(job.unwrap())?.is_err());
+    // dropping the worker must report the same cancellation as an explicit abort.
+    assert_eq!(second.block_on(job.unwrap())?, Err(stellio::JoinError));
     Ok(())
 }
 
