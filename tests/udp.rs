@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use stellio::net::UdpSocket;
 use stellio::time::timeout;
-use stellio::{Runtime, issuer};
+use stellio::{Handle, Runtime};
 
 const V4: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 const V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -17,7 +17,7 @@ fn receive_and_recycle() -> io::Result<()> {
         Runtime::for_worker(1, index, 4)?.block_on(timeout(
             Duration::from_secs(5),
             async {
-                eprintln!("udp driver {:?}", issuer().pressure().driver);
+                eprintln!("udp driver {:?}", Handle::current().pressure().driver);
                 for ip in [V4, V6] {
                     let server = UdpSocket::bind("[::]:0".parse().unwrap())?;
                     let addr = server.local_addr()?;

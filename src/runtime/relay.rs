@@ -35,7 +35,7 @@ impl Local {
         let entry = relays.get_mut(&id).expect("completion without a slot");
         let permit = entry.permit.take();
         let wake = entry.waker.take();
-        self.issuer.finish();
+        self.handle.finish();
         if wake.is_some() {
             entry.result = Some(report);
         } else {
@@ -62,7 +62,7 @@ impl Drop for Request {
                 Some(_) => {
                     relays.remove(&self.id);
                 }
-                None => owner.issuer.cancel(self.id),
+                None => owner.handle.cancel(self.id),
             }
         }
     }
@@ -167,14 +167,14 @@ async fn run(
         let local = request.owner.upgrade().expect("relay outlived its worker");
         if sockets.is_some() {
             let permit = if let Some(permit) = reserved.take() {
-                // issuer identity protects the destination's physical slot budget.
-                if !permit.belongs_to(&local.issuer) {
+                // handle identity protects the destination's physical slot budget.
+                if !permit.belongs_to(&local.handle) {
                     return Poll::Ready(Err(std::io::Error::from(
                         std::io::ErrorKind::InvalidInput,
                     )));
                 }
                 permit
-            } else if let Some(permit) = local.issuer.poll(id, cx.waker()) {
+            } else if let Some(permit) = local.handle.poll(id, cx.waker()) {
                 permit
             } else {
                 return Poll::Pending;
@@ -185,10 +185,10 @@ async fn run(
             slot.set(Some(ring.admit(id, client, upstream)?));
             let choice = Admission {
                 driver,
-                concurrency: local.issuer.capacity() - ring.available(),
+                concurrency: local.handle.capacity() - ring.available(),
             };
             drop(ring);
-            local.issuer.start();
+            local.handle.start();
             local.relays.borrow_mut().insert(
                 id,
                 Completion {

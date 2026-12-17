@@ -44,13 +44,13 @@ impl Pair {
 pub fn exercise() -> io::Result<()> {
     for index in [0, 1, 3] {
         let mut worker = Runtime::for_worker(2, index, 4)?;
+        let handle = worker.handle();
         worker.block_on(async {
-            let issuer = stellio::issuer();
-            let pressure = issuer.pressure();
+            let pressure = handle.pressure();
             eprintln!(
                 "worker {index} {:?} setup {:?}",
                 pressure.driver,
-                issuer.setup_error()
+                handle.setup_error()
             );
             // unavailable BPF drivers must report a working splice fallback.
             let expected = match (index, pressure.fallback) {
@@ -59,7 +59,7 @@ pub fn exercise() -> io::Result<()> {
                 _ => stellio::Driver::Splice,
             };
             assert_eq!(pressure.driver, expected);
-            assert_eq!(pressure.fallback, issuer.setup_error().is_some());
+            assert_eq!(pressure.fallback, handle.setup_error().is_some());
         })?;
         transfer(&mut worker)?;
     }
@@ -182,7 +182,7 @@ pub fn windows() -> io::Result<()> {
             }
             if credits == 1 {
                 first.abort();
-                while stellio::issuer().pressure().running != 0 {
+                while stellio::Handle::current().pressure().running != 0 {
                     sleep(Duration::from_millis(1)).await;
                 }
             }

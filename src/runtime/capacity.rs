@@ -1,5 +1,5 @@
-//! one shared reservation ledger per issuer. a reservation covers handoff,
-//! upstream setup and kernel drain. telemetry never changes its hard limit.
+//! one reservation ledger shared by all handles to a runtime. a reservation covers
+//! handoff, upstream setup and kernel drain. telemetry never changes its hard limit.
 use super::{super::Driver, pressure::Sample};
 use std::collections::BTreeMap;
 use std::sync::{
@@ -11,9 +11,12 @@ use std::sync::{
 };
 use std::task::Waker;
 
-/// a shareable handle to a single live ring.
+/// reserve TCP relay slots and inspect a [runtime](super::Runtime) from any thread.
+///
+/// obtain a handle with [super::Runtime::handle] or [Handle::current]. clones
+/// share one capacity limit. keeping a handle does not keep the runtime alive.
 #[derive(Clone)]
-pub struct Issuer(Arc<State>);
+pub struct Handle(Arc<State>);
 
 struct State {
     capacity: usize,
@@ -30,24 +33,27 @@ struct State {
 const SHIFT: u32 = usize::BITS / 2;
 const MASK: usize = (1 << SHIFT) - 1;
 
-/// advisory telemetry. only a successful reservation promises space.
+/// advisory load and ring telemetry snapshot from [Handle::pressure].
+/// only a successful reservation from [Handle::try_reserve] guarantees a slot.
+/// the sampled `ready`, `delay_us` and `stalled` fields are absent before
+/// the first observation and when the sample is more than two seconds old.
 #[derive(Clone, Copy, Debug)]
 pub struct Pressure {
-    /// physical relay slots on the resident ring.
+    /// physical relay slots configured on the ring.
     pub capacity: usize,
-    /// current admission ceiling. zero after shutdown.
+    /// current admission ceiling. zero after runtime drop.
     pub limit: usize,
-    /// all outstanding permits including running and draining work.
+    /// all outstanding permits, including running and draining relays.
     pub reserved: usize,
-    /// submitted relays awaiting their last completion.
+    /// active relays awaiting their final completion.
     pub running: usize,
     /// peak number of tasks queued behind a polled task.
     pub ready: Option<usize>,
-    /// peak wake-to-poll delay during the observation interval.
+    /// peak wake-to-poll delay during the observation interval, in microseconds.
     pub delay_us: Option<usize>,
     /// relays waiting on at least one blocked write direction.
     pub stalled: Option<usize>,
-    /// age of the last observation, absent until the first publication.
+    /// age of the last observation in milliseconds, absent until first publication.
     pub sample_age_ms: Option<u64>,
     /// successful payload completions since worker creation.
     pub data_cqes: u64,
@@ -55,24 +61,31 @@ pub struct Pressure {
     pub carried_cqes: u64,
     /// subset already visible two returns ago.
     pub twice_cqes: u64,
-    /// cumulative lower bound on waiting across turn boundaries.
+    /// cumulative lower bound on queue waiting across turn boundaries, in nanoseconds.
     pub queue_wait_floor_ns: u64,
-    /// actual resident driver and initial tuning.
+    /// active TCP relay backend on this worker.
     pub driver: Driver,
-    /// the preferred driver failed during setup.
+    /// whether the preferred driver failed during setup and fell back to splice.
     pub fallback: bool,
 }
 
 impl Pressure {
-    /// remaining credits after charging handoffs, running and draining slots.
+    /// remaining slots available for reservation.
     pub fn available(&self) -> usize {
         self.limit.saturating_sub(self.reserved)
     }
 }
 
-/// a single-use credit for this issuer. cannot be cloned or used on another ring.
+/// one TCP relay slot reserved by [Handle::try_reserve].
+///
+/// you can send the permit to another thread. start the relay on the runtime
+/// that issued it. use [Self::connect] and [Self::write_all] to keep the
+/// reservation through upstream setup, then pass both streams to [Self::relay].
+///
+/// dropping an unused permit releases the slot. if you cancel a submitted
+/// operation, the slot stays reserved until the worker reaps its last completion.
 pub struct RelayPermit {
-    owner: Issuer,
+    owner: Handle,
     guard: Option<Box<dyn Send>>,
 }
 
@@ -83,8 +96,8 @@ impl RelayPermit {
         self
     }
 
-    pub(super) fn belongs_to(&self, issuer: &Issuer) -> bool {
-        Arc::ptr_eq(&self.owner.0, &issuer.0)
+    pub(super) fn belongs_to(&self, handle: &Handle) -> bool {
+        Arc::ptr_eq(&self.owner.0, &handle.0)
     }
 }
 
@@ -95,12 +108,16 @@ impl Drop for RelayPermit {
     }
 }
 
-/// the handle may be shared with other threads before they open an upstream.
-pub fn issuer() -> Issuer {
-    super::current().issuer.clone()
-}
+impl Handle {
+    /// return a handle to the [super::Runtime] driving the current thread.
+    ///
+    /// # panics
+    ///
+    /// panics if called outside [super::Runtime::block_on].
+    pub fn current() -> Self {
+        super::current().handle.clone()
+    }
 
-impl Issuer {
     pub(super) fn new(
         capacity: usize,
         driver: Driver,
@@ -117,7 +134,8 @@ impl Issuer {
         }))
     }
 
-    /// reserve without waiting. the limit and outstanding count change atomically.
+    /// reserve one relay slot without waiting.
+    /// returns `None` if the runtime is at capacity or has been dropped.
     pub fn try_reserve(&self) -> Option<RelayPermit> {
         self.0
             .ledger
@@ -126,12 +144,12 @@ impl Issuer {
             .map(|_| RelayPermit { owner: self.clone(), guard: None })
     }
 
-    /// initial setup failure when the issuer had to use a fallback ring.
+    /// initial setup failure when the runtime had to fall back to [Driver::Splice].
     pub fn setup_error(&self) -> Option<&std::io::Error> {
         self.0.setup_error.as_ref()
     }
 
-    /// concurrent pressure updates may race this advisory snapshot.
+    /// read an advisory load and telemetry snapshot for this runtime.
     pub fn pressure(&self) -> Pressure {
         let s = &self.0;
         let ledger = s.ledger.load(Acquire);

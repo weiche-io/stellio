@@ -1,8 +1,8 @@
-//! a worker-local executor. tasks, timers and relays share a single issuer.
+//! a worker-local executor. tasks, timers and relays share a single `io_uring` ring.
 //! ordinary futures are polled only in Rust, including on the BPF paths.
 mod capacity;
 pub mod datagram;
-pub use capacity::{Issuer, Pressure, RelayPermit, issuer};
+pub use capacity::{Handle, Pressure, RelayPermit};
 mod notify;
 mod pressure;
 
@@ -46,7 +46,7 @@ impl Drop for Enter {
 
 struct Local {
     pool: RefCell<Pool>,
-    issuer: Issuer,
+    handle: Handle,
     waits: RefCell<readiness::Waits>,
     ready: Arc<Ready>,
     next: Cell<u64>,
@@ -90,20 +90,23 @@ impl Local {
     }
 }
 
-/// one thread and one ring. construct the worker on its issuing thread.
-/// spawned tasks persist between calls to block_on and stop on runtime drop.
+/// a single-threaded `io_uring` runtime. construct it on the thread that will
+/// drive it. spawned tasks persist between calls to [Runtime::block_on] and
+/// are cancelled when the runtime is dropped.
 ///
 /// ```no_run
 /// use stellio::{Runtime, spawn, time::sleep};
 /// use std::time::Duration;
-/// let mut worker = Runtime::new()?;
-/// let answer = worker.block_on(async {
+///
+/// let mut rt = Runtime::new()?;
+/// let answer = rt.block_on(async {
 ///     let job = spawn(async {
 ///         sleep(Duration::from_millis(1)).await;
 ///         42
 ///     });
 ///     job.await
 /// })??;
+/// assert_eq!(answer, 42);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct Runtime {
@@ -115,7 +118,7 @@ pub struct Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        self.local.issuer.close();
+        self.local.handle.close();
     }
 }
 
@@ -147,6 +150,28 @@ impl Runtime {
         Self::build(capacity, (workers > 1).then_some(index))
     }
 
+    /// return a shareable handle to this runtime for cross-thread slot
+    /// reservation and load inspection.
+    ///
+    /// ```
+    /// use stellio::{Handle, Runtime};
+    ///
+    /// # fn main() -> std::io::Result<()> {
+    /// let mut runtime = Runtime::with_capacity(1)?;
+    /// let handle = runtime.handle();
+    /// let permit = handle.try_reserve().unwrap();
+    /// runtime.block_on(async {
+    ///     // both handles draw from the same slot budget.
+    ///     assert!(Handle::current().try_reserve().is_none());
+    /// })?;
+    /// drop(permit);
+    /// assert_eq!(handle.pressure().available(), 1);
+    /// # Ok(()) }
+    /// ```
+    pub fn handle(&self) -> Handle {
+        self.local.handle.clone()
+    }
+
     fn build(capacity: usize, index: Option<usize>) -> io::Result<Self> {
         let fallback = Driver::Splice;
         let driver = match index.map(|i| i % 4) {
@@ -158,12 +183,12 @@ impl Runtime {
             Err(e) if driver != fallback => (Pool::new(fallback, capacity)?, Some(e)),
             other => (other?, None),
         };
-        let issuer = Issuer::new(capacity, pool.driver, setup_error);
+        let handle = Handle::new(capacity, pool.driver, setup_error);
         let ready = Ready::new()?;
         let clock = Clock::new(&ready)?;
         let local = Rc::new(Local {
             pool: RefCell::new(pool),
-            issuer,
+            handle,
             waits: RefCell::default(),
             ready,
             next: Cell::default(),
@@ -210,7 +235,7 @@ impl Runtime {
                     if let Poll::Ready(output) =
                         root.as_mut().poll(&mut Context::from_waker(&waker))
                     {
-                        self.monitor.publish(&local.issuer, Instant::now());
+                        self.monitor.publish(&local.handle, Instant::now());
                         return Ok(output);
                     }
                 } else {
@@ -224,7 +249,7 @@ impl Runtime {
                 }
             }
 
-            let next = self.monitor.update(&local.issuer, local.next_deadline());
+            let next = self.monitor.update(&local.handle, local.next_deadline());
             let (udp, backlog) =
                 local.pool.borrow_mut().streams.prepare(&mut self.clock.control);
             let more =

@@ -1,6 +1,6 @@
 //! passive per-issuer telemetry. a turn can sleep, submit or handle controls
 //! without completing any payload. only confirmed data CQEs contribute.
-use super::{super::Probe, Issuer};
+use super::{super::Probe, Handle};
 use std::time::{Duration, Instant};
 
 const PERIOD: Duration = Duration::from_millis(20);
@@ -95,8 +95,8 @@ impl Monitor {
         probe.roll();
     }
 
-    pub fn publish(&mut self, issuer: &Issuer, now: Instant) {
-        issuer.publish(self.sample);
+    pub fn publish(&mut self, handle: &Handle, now: Instant) {
+        handle.publish(self.sample);
         self.published = Some(now);
         self.sample.ready = 0;
         self.sample.delay_us = 0;
@@ -106,14 +106,14 @@ impl Monitor {
     /// low-frequency wake to expose progress or the final release.
     pub fn update(
         &mut self,
-        issuer: &Issuer,
+        handle: &Handle,
         deadline: Option<Instant>,
     ) -> Option<Instant> {
         let now = Instant::now();
         if self.published.is_none_or(|t| now.duration_since(t) >= PERIOD) {
-            self.publish(issuer, now);
+            self.publish(handle, now);
         }
-        if !issuer.running() && self.sample.at <= self.published {
+        if !handle.running() && self.sample.at <= self.published {
             return deadline;
         }
         let due = self.published.unwrap() + REFRESH;
@@ -174,26 +174,26 @@ mod tests {
 
     #[test]
     fn slow_polls_cannot_change_or_reopen_the_ledger() {
-        let issuer = Issuer::new(4, Driver::Splice, None);
+        let handle = Handle::new(4, Driver::Splice, None);
         let mut m = Monitor::default();
         for _ in 0..4 {
             // even consecutive delays with queued work are purely observational.
             m.poll(Instant::now() - PERIOD, 128);
-            m.publish(&issuer, Instant::now());
-            let s = issuer.pressure();
+            m.publish(&handle, Instant::now());
+            let s = handle.pressure();
             assert_eq!((s.ready, s.limit), (Some(128), 4));
             assert_eq!((s.data_cqes, s.queue_wait_floor_ns), (0, 0));
         }
-        let permits: Vec<_> = (0..4).map(|_| issuer.try_reserve().unwrap()).collect();
-        assert!(issuer.try_reserve().is_none());
-        issuer.close();
+        let permits: Vec<_> = (0..4).map(|_| handle.try_reserve().unwrap()).collect();
+        assert!(handle.try_reserve().is_none());
+        handle.close();
         drop(permits);
         // a delayed publication cannot grant a permit after shutdown.
         m.sample.at = Some(Instant::now() - STALE - PERIOD);
-        m.publish(&issuer, Instant::now());
-        let s = issuer.pressure();
+        m.publish(&handle, Instant::now());
+        let s = handle.pressure();
         assert_eq!((s.ready, s.delay_us, s.stalled), (None, None, None));
         assert_eq!((s.limit, s.reserved), (0, 0));
-        assert!(issuer.try_reserve().is_none());
+        assert!(handle.try_reserve().is_none());
     }
 }

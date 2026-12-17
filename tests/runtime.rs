@@ -192,8 +192,8 @@ fn a_permit_stays_charged_until_the_cancelled_slot_drains() -> io::Result<()> {
     let _client = std::net::TcpStream::connect(address)?;
     let _server = std::net::TcpStream::connect(address)?;
     let owner = runtime.block_on(async {
-        let issuer = stellio::issuer();
-        let remote = issuer.clone();
+        let handle = stellio::Handle::current();
+        let remote = handle.clone();
         let permit = std::thread::spawn(move || remote.try_reserve().unwrap())
             .join()
             .unwrap();
@@ -207,19 +207,19 @@ fn a_permit_stays_charged_until_the_cancelled_slot_drains() -> io::Result<()> {
         sleep(Duration::from_millis(2)).await;
         drop(pending);
         // the caller is gone but the worker has yet to reap the cancellation.
-        assert!(issuer.try_reserve().is_none());
-        assert_eq!(issuer.pressure().running, 1);
+        assert!(handle.try_reserve().is_none());
+        assert_eq!(handle.pressure().running, 1);
         assert_eq!(released.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         timeout(Duration::from_secs(2), async {
-            while issuer.pressure().reserved != 0 {
+            while handle.pressure().reserved != 0 {
                 sleep(Duration::from_millis(1)).await;
             }
         })
         .await?;
         // reuse must also release the application resource exactly once.
         assert_eq!(released.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected));
-        assert!(issuer.try_reserve().is_some());
-        Ok::<_, io::Error>(issuer)
+        assert!(handle.try_reserve().is_some());
+        Ok::<_, io::Error>(handle)
     })??;
     drop(runtime);
     // a stale directory entry must not admit work after worker shutdown.
@@ -257,8 +257,8 @@ fn setup_credit_survives_a_cancelled_socket_poll() -> io::Result<()> {
     socket2::SockRef::from(&socket).set_send_buffer_size(4096)?;
     socket2::SockRef::from(&peer).set_recv_buffer_size(4096)?;
     Runtime::with_capacity(1)?.block_on(async {
-        let issuer = stellio::issuer();
-        let permit = issuer.try_reserve().unwrap();
+        let handle = stellio::Handle::current();
+        let permit = handle.try_reserve().unwrap();
         let upstream = stellio::net::TcpStream::from_std(socket)?;
         let bytes = vec![0; 1024 * 1024];
         let mut prefix = Box::pin(permit.write_all(&upstream, &bytes));
@@ -267,15 +267,15 @@ fn setup_credit_survives_a_cancelled_socket_poll() -> io::Result<()> {
         drop(prefix);
         drop(upstream);
         // cancellation does not free the credit until the original poll retires.
-        assert_eq!(issuer.pressure().running, 0);
-        assert!(issuer.try_reserve().is_none());
+        assert_eq!(handle.pressure().running, 0);
+        assert!(handle.try_reserve().is_none());
         timeout(Duration::from_secs(1), async {
-            while issuer.pressure().reserved != 0 {
+            while handle.pressure().reserved != 0 {
                 sleep(Duration::from_millis(1)).await;
             }
         })
         .await?;
-        assert!(issuer.try_reserve().is_some());
+        assert!(handle.try_reserve().is_some());
         Ok(())
     })?
 }

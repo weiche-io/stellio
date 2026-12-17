@@ -5,7 +5,7 @@
 //! [RelayPermit::relay] hands both directions to the selected driver.
 //!
 //! ```no_run
-//! use stellio::{Runtime, issuer, net::{TcpListener, TcpStream}, time::timeout};
+//! use stellio::{Runtime, Handle, net::{TcpListener, TcpStream}, time::timeout};
 //! use std::time::Duration;
 //! # fn serve_once() -> std::io::Result<()> {
 //! let listener = TcpListener::bind("[::]:8080".parse().unwrap())?;
@@ -13,7 +13,7 @@
 //! Runtime::new()?.block_on(async {
 //!     let (client, _) = listener.accept().await?;
 //!     // reject excess load before creating an upstream socket.
-//!     let permit = issuer().try_reserve()
+//!     let permit = Handle::current().try_reserve()
 //!         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
 //!     let server = timeout(Duration::from_secs(2), TcpStream::connect(upstream)).await??;
 //!     permit.relay(client, server).await
@@ -24,7 +24,7 @@
 //! [Runtime::new] tries BPF multishot and falls back to user-driven splice.
 //! [Runtime::with_capacity] sets the slot budget. [Runtime::for_worker] spreads
 //! resident drivers across a group of workers at startup. inspect the actual
-//! driver and any setup failure through [issuer].
+//! driver and any setup failure through [Handle::current].
 //!
 //! each TCP multishot direction starts with a private 4 KiB receive. once
 //! a full read has been sent, it can borrow one of two burst windows per
@@ -60,8 +60,8 @@ use std::io;
 pub use self::multishot::BufferStats;
 pub use self::pool::Driver;
 pub use self::runtime::{
-    Admission, Issuer, JoinError, Pressure, RelayPermit, Runtime, Task, issuer, relay,
-    spawn, time, yield_now,
+    Admission, Handle, JoinError, Pressure, RelayPermit, Runtime, Task, relay, spawn,
+    time, yield_now,
 };
 
 /// return `true` when `error` represents an expected TCP peer close during I/O
