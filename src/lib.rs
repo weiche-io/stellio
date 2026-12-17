@@ -1,45 +1,64 @@
-//! run local Rust futures and full-duplex TCP relays on a Linux io_uring worker.
+//! a single-threaded async runtime for TCP and UDP gateways on Linux `io_uring`.
 //!
-//! [Runtime] owns one ring. [spawn] schedules local tasks, [time] supplies
-//! deadlines, and [net] provides nonblocking sockets. after protocol setup,
-//! [RelayPermit::relay] hands both directions to the selected driver.
+//! create a [Runtime] on each worker thread. [Runtime::block_on] drives the
+//! root future, local [tasks](spawn), [timers](time) and [sockets](net) on
+//! one ring. tasks may hold values that do not implement `Send`.
+//!
+//! # relay one TCP connection
+//!
+//! reserve a slot before connecting upstream to reject excess traffic early.
+//! [RelayPermit::connect] returns the permit with the new stream.
+//! [RelayPermit::relay] takes both streams and forwards each direction until
+//! EOF, so a client can close its write half and still receive the response.
 //!
 //! ```no_run
-//! use stellio::{Runtime, Handle, net::{TcpListener, TcpStream}, time::timeout};
+//! use std::io;
 //! use std::time::Duration;
-//! # fn serve_once() -> std::io::Result<()> {
+//! use stellio::{Handle, Runtime, net::TcpListener, time::timeout};
+//!
+//! # fn main() -> io::Result<()> {
 //! let listener = TcpListener::bind("[::]:8080".parse().unwrap())?;
 //! let upstream = "[::1]:9000".parse().unwrap();
 //! Runtime::new()?.block_on(async {
 //!     let (client, _) = listener.accept().await?;
-//!     // reject excess load before creating an upstream socket.
-//!     let permit = Handle::current().try_reserve()
-//!         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
-//!     let server = timeout(Duration::from_secs(2), TcpStream::connect(upstream)).await??;
-//!     permit.relay(client, server).await
+//!     let permit = Handle::current()
+//!         .try_reserve()
+//!         .ok_or(io::ErrorKind::WouldBlock)?;
+//!     let (server, permit) =
+//!         timeout(Duration::from_secs(2), permit.connect(upstream)).await??;
+//!     let stats = permit.relay(client, server).await?;
+//!     println!("sent {} bytes, received {} bytes", stats.upload, stats.download);
+//!     Ok::<_, io::Error>(())
 //! })??;
-//! # Ok(()) }
+//! # Ok(())
+//! # }
 //! ```
 //!
-//! [Runtime::new] tries BPF multishot and falls back to user-driven splice.
-//! [Runtime::with_capacity] sets the slot budget. [Runtime::for_worker] spreads
-//! resident drivers across a group of workers at startup. inspect the actual
-//! driver and any setup failure through [Handle::current].
+//! if both streams are already connected, [`TcpStream::relay`](net::TcpStream::relay)
+//! waits for capacity. [relay] does the same for [`std::net::TcpStream`].
+//! for long connections, [RelayPermit::relay_observed] reports [Admission]
+//! and periodic [RelayProgress] before returning [RelayStats].
 //!
-//! each TCP multishot direction starts with a private 4 KiB receive. once
-//! a full read has been sent, it can borrow one of two burst windows per
-//! eight relay slots (rounded up). each window has eight 16 KiB buffers
-//! and a 4 KiB descriptor page. the window stays exclusive through relay
-//! retirement. when all windows are in use, direct reads keep progressing.
+//! # receive UDP batches
 //!
-//! for UDP listeners, [net::UdpSocket::into_multishot] opts into batched
-//! recvmsg on the same ring. [net::PollSocket::udp_receiver] lets a
-//! protocol adapter keep its existing socket configuration and sender.
+//! use [net::UdpSocket] for individual datagrams. [net::UdpSocket::into_multishot]
+//! shows how to receive a batch, send replies and recycle the buffers.
+//! [net::PollSocket::udp_receiver] lets a protocol adapter keep its own sender.
 //!
-//! the BPF driver targets linux 7.3 with BTF and CONFIG_IO_URING_BPF_OPS.
-//! both drivers build with clang's BPF target, linux headers, libbpf,
-//! libelf and zlib. from the repository root, run `nix develop` to load
-//! the pinned toolchain or `nix develop -c cargo test` to run the tests.
+//! # configure workers
+//!
+//! [Runtime::new] prefers [Driver::Multishot] and falls back to [Driver::Splice]
+//! if setup fails. [Runtime::with_capacity] sets the concurrent relay limit.
+//! [Runtime::for_worker] distributes [drivers](Driver) across worker threads.
+//! inspect the current driver and load with [Handle::pressure], and the reason
+//! for a fallback with [Handle::setup_error].
+//!
+//! # build
+//!
+//! the BPF drivers target Linux 7.3 with BTF and `CONFIG_IO_URING_BPF_OPS`.
+//! building Stellio requires Clang with its BPF target, Linux headers,
+//! `libbpf`, `libelf` and `zlib`. from the repository root, run `nix develop`
+//! to load the pinned toolchain or `nix develop -c cargo test` to run the tests.
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("stellio requires linux io_uring");
