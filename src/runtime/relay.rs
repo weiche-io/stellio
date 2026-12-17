@@ -4,8 +4,8 @@ use std::rc::{Rc, Weak};
 use std::task::{Poll, Waker};
 use std::{cell::Cell, future::poll_fn, pin::pin, time::Duration};
 
-use super::super::{Driver, Relay};
-use super::{Local, Ticket, current};
+use super::super::{Driver, RelayProgress, RelayStats};
+use super::{Local, RelayPermit, current};
 use std::io::Result;
 
 /// backend driver and active relay count recorded when a relay is admitted.
@@ -18,9 +18,9 @@ pub struct Admission {
 }
 
 pub struct Completion {
-    pub result: Option<Result<Relay>>,
+    pub result: Option<Result<RelayStats>>,
     waker: Option<Waker>,
-    ticket: Option<Ticket>,
+    permit: Option<RelayPermit>,
 }
 
 struct Request {
@@ -29,11 +29,11 @@ struct Request {
 }
 
 impl Local {
-    pub fn complete(&self, id: u64, report: Result<Relay>) {
+    pub fn complete(&self, id: u64, report: Result<RelayStats>) {
         // the ring has drained both directions and returned the physical slot.
         let mut relays = self.relays.borrow_mut();
         let entry = relays.get_mut(&id).expect("completion without a slot");
-        let ticket = entry.ticket.take();
+        let permit = entry.permit.take();
         let wake = entry.waker.take();
         self.issuer.finish();
         if wake.is_some() {
@@ -42,7 +42,7 @@ impl Local {
             relays.remove(&id);
         }
         drop(relays);
-        drop(ticket);
+        drop(permit);
         if let Some(waker) = wake {
             waker.wake();
         }
@@ -68,29 +68,29 @@ impl Drop for Request {
     }
 }
 
-/// own both TCP streams through their half-closes. wait in FIFO order if
-/// the ring is full. dropping this future shuts down both connected sockets.
-/// do not issue concurrent I/O through other handles to these sockets.
-pub async fn relay(client: TcpStream, upstream: TcpStream) -> Result<Relay> {
+/// relay both directions of two TCP streams until both halves reach EOF.
+/// waits in FIFO order if the ring is at capacity. cancelling an active relay
+/// shuts down both sockets. do not perform concurrent I/O on these streams.
+pub async fn relay(client: TcpStream, upstream: TcpStream) -> Result<RelayStats> {
     run(client, upstream, None, &Cell::new(None), |_| {}).await
 }
 
 /// poll the same owned relay before every observation. a completed relay may
 /// already have given its slot to another future, so never inspect it on ready.
 async fn observe(
-    ticket: Option<Ticket>,
+    permit: Option<RelayPermit>,
     client: TcpStream,
     upstream: TcpStream,
     period: Duration,
     on_admit: impl FnOnce(Admission),
-    mut observe: impl FnMut(super::super::RelayProgress) -> bool,
-) -> Result<Relay> {
+    mut on_progress: impl FnMut(RelayProgress) -> bool,
+) -> Result<RelayStats> {
     // a zero duration would keep polling without giving the ring a turn.
     if period.is_zero() {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
     let slot = Cell::new(None);
-    let mut relay = pin!(run(client, upstream, ticket, &slot, on_admit));
+    let mut relay = pin!(run(client, upstream, permit, &slot, on_admit));
     loop {
         if let Ok(result) = super::time::timeout(period, relay.as_mut()).await {
             return result;
@@ -99,20 +99,22 @@ async fn observe(
         if let Some(id) = slot.get() {
             let progress = current().pool.borrow_mut().progress(id)?;
             // a revoked observation must not keep waking an idle relay.
-            if !observe(progress) {
+            if !on_progress(progress) {
                 return relay.await;
             }
         }
     }
 }
 
-impl Ticket {
-    /// consume this reservation on the destination worker without a second queue.
+impl RelayPermit {
+    /// consume this permit to relay `client` and `upstream` on the owning worker
+    /// without waiting in the admission queue. using a different worker returns
+    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput).
     pub async fn relay(
         self,
         client: super::super::net::TcpStream,
         upstream: super::super::net::TcpStream,
-    ) -> Result<Relay> {
+    ) -> Result<RelayStats> {
         run(
             client.into_std()?,
             upstream.into_std()?,
@@ -123,22 +125,26 @@ impl Ticket {
         .await
     }
 
-    /// observe on the owner while keeping the ticket until physical release.
-    pub async fn observe(
+    /// consume this permit to relay `client` and `upstream` while periodically
+    /// reporting progress. `on_admit` runs once when the relay acquires a slot.
+    /// `on_progress` runs after each `period` while the relay is pending.
+    /// returning `false` stops observations and lets the relay run to completion.
+    /// a zero period returns [`InvalidInput`](std::io::ErrorKind::InvalidInput).
+    pub async fn relay_observed(
         self,
         client: super::super::net::TcpStream,
         upstream: super::super::net::TcpStream,
         period: Duration,
         on_admit: impl FnOnce(Admission),
-        progress: impl FnMut(super::super::RelayProgress) -> bool,
-    ) -> Result<Relay> {
+        on_progress: impl FnMut(RelayProgress) -> bool,
+    ) -> Result<RelayStats> {
         observe(
             Some(self),
             client.into_std()?,
             upstream.into_std()?,
             period,
             on_admit,
-            progress,
+            on_progress,
         )
         .await
     }
@@ -147,10 +153,10 @@ impl Ticket {
 async fn run(
     client: TcpStream,
     upstream: TcpStream,
-    mut reserved: Option<Ticket>,
+    mut reserved: Option<RelayPermit>,
     slot: &Cell<Option<usize>>,
     on_admit: impl FnOnce(Admission),
-) -> Result<Relay> {
+) -> Result<RelayStats> {
     let request = {
         let local = current();
         Request { id: local.id(), owner: Rc::downgrade(&local) }
@@ -160,16 +166,16 @@ async fn run(
     poll_fn(|cx| {
         let local = request.owner.upgrade().expect("relay outlived its worker");
         if sockets.is_some() {
-            let ticket = if let Some(ticket) = reserved.take() {
+            let permit = if let Some(permit) = reserved.take() {
                 // issuer identity protects the destination's physical slot budget.
-                if !ticket.belongs_to(&local.issuer) {
+                if !permit.belongs_to(&local.issuer) {
                     return Poll::Ready(Err(std::io::Error::from(
                         std::io::ErrorKind::InvalidInput,
                     )));
                 }
-                ticket
-            } else if let Some(ticket) = local.issuer.poll(id, cx.waker()) {
-                ticket
+                permit
+            } else if let Some(permit) = local.issuer.poll(id, cx.waker()) {
+                permit
             } else {
                 return Poll::Pending;
             };
@@ -188,7 +194,7 @@ async fn run(
                 Completion {
                     result: None,
                     waker: Some(cx.waker().clone()),
-                    ticket: Some(ticket),
+                    permit: Some(permit),
                 },
             );
             on_admit(choice);

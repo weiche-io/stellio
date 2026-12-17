@@ -184,7 +184,7 @@ fn an_expired_timer_precedes_a_backlog_of_new_connections() -> io::Result<()> {
 }
 
 #[test]
-fn a_ticket_stays_charged_until_the_cancelled_slot_drains() -> io::Result<()> {
+fn a_permit_stays_charged_until_the_cancelled_slot_drains() -> io::Result<()> {
     use stellio::net::TcpStream;
     let mut runtime = Runtime::with_capacity(1)?;
     let listener = std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0))?;
@@ -194,14 +194,14 @@ fn a_ticket_stays_charged_until_the_cancelled_slot_drains() -> io::Result<()> {
     let owner = runtime.block_on(async {
         let issuer = stellio::issuer();
         let remote = issuer.clone();
-        let ticket = std::thread::spawn(move || remote.try_reserve().unwrap())
+        let permit = std::thread::spawn(move || remote.try_reserve().unwrap())
             .join()
             .unwrap();
         let (done, released) = std::sync::mpsc::channel::<()>();
-        let ticket = ticket.holding(done);
+        let permit = permit.holding(done);
         let client = TcpStream::from_std(listener.accept()?.0)?;
         let server = TcpStream::from_std(listener.accept()?.0)?;
-        let mut pending = Box::pin(ticket.relay(client, server));
+        let mut pending = Box::pin(permit.relay(client, server));
         // submit and let the kernel arm receives before cancelling the task.
         assert!(futures::poll!(&mut pending).is_pending());
         sleep(Duration::from_millis(2)).await;
@@ -258,10 +258,10 @@ fn setup_credit_survives_a_cancelled_socket_poll() -> io::Result<()> {
     socket2::SockRef::from(&peer).set_recv_buffer_size(4096)?;
     Runtime::with_capacity(1)?.block_on(async {
         let issuer = stellio::issuer();
-        let ticket = issuer.try_reserve().unwrap();
+        let permit = issuer.try_reserve().unwrap();
         let upstream = stellio::net::TcpStream::from_std(socket)?;
         let bytes = vec![0; 1024 * 1024];
-        let mut prefix = Box::pin(ticket.write_all(&upstream, &bytes));
+        let mut prefix = Box::pin(permit.write_all(&upstream, &bytes));
         // keep polling until the receiver window closes and a poll is submitted.
         assert!(timeout(Duration::from_millis(20), &mut prefix).await.is_err());
         drop(prefix);

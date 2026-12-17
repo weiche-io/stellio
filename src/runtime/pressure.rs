@@ -184,11 +184,11 @@ mod tests {
             assert_eq!((s.ready, s.limit), (Some(128), 4));
             assert_eq!((s.data_cqes, s.queue_wait_floor_ns), (0, 0));
         }
-        let tickets: Vec<_> = (0..4).map(|_| issuer.try_reserve().unwrap()).collect();
+        let permits: Vec<_> = (0..4).map(|_| issuer.try_reserve().unwrap()).collect();
         assert!(issuer.try_reserve().is_none());
         issuer.close();
-        drop(tickets);
-        // a delayed publication cannot grant a ticket after shutdown.
+        drop(permits);
+        // a delayed publication cannot grant a permit after shutdown.
         m.sample.at = Some(Instant::now() - STALE - PERIOD);
         m.publish(&issuer, Instant::now());
         let s = issuer.pressure();

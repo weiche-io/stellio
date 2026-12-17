@@ -20,7 +20,7 @@ use std::rc::Rc;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::runtime::readiness::wait;
-use super::{Relay, Ticket, relay};
+use super::{RelayPermit, RelayStats, relay};
 
 /// a local TCP listener. an unspecified IPv6 address also accepts IPv4 peers.
 pub struct TcpListener(Rc<net::TcpListener>);
@@ -76,8 +76,8 @@ impl TcpStream {
 
     async fn opening(
         address: SocketAddr,
-        mut ticket: Option<Ticket>,
-    ) -> io::Result<(Self, Option<Ticket>)> {
+        mut permit: Option<RelayPermit>,
+    ) -> io::Result<(Self, Option<RelayPermit>)> {
         let remote = SockAddr::from(address);
         let socket = Socket::new(remote.domain(), Type::STREAM, Some(Protocol::TCP))?;
         socket.set_nonblocking(true)?;
@@ -88,13 +88,13 @@ impl TcpStream {
         };
         let stream = Self(Rc::new(socket.into()));
         if pending {
-            ticket = wait(stream.0.clone(), libc::POLLOUT).holding(ticket).await?;
+            permit = wait(stream.0.clone(), libc::POLLOUT).holding(permit).await?;
             // a refused connection can also wake a writable poll.
             if let Some(error) = stream.0.take_error()? {
                 return Err(error);
             }
         }
-        Ok((stream, ticket))
+        Ok((stream, permit))
     }
 
     /// take ownership of an established stream and put it in nonblocking mode.
@@ -179,13 +179,13 @@ impl TcpStream {
     async fn prefix(
         &self,
         mut buf: &[u8],
-        mut ticket: Option<Ticket>,
-    ) -> io::Result<Option<Ticket>> {
+        mut permit: Option<RelayPermit>,
+    ) -> io::Result<Option<RelayPermit>> {
         while !buf.is_empty() {
             let n = match self.0.as_ref().write(buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    ticket = wait(self.0.clone(), libc::POLLOUT).holding(ticket).await?;
+                    permit = wait(self.0.clone(), libc::POLLOUT).holding(permit).await?;
                     continue;
                 }
                 result => result?,
@@ -196,24 +196,26 @@ impl TcpStream {
             }
             buf = &buf[n..];
         }
-        Ok(ticket)
+        Ok(permit)
     }
 
-    /// hand off both directions to the selected data path through both FINs.
-    pub async fn relay(self, upstream: Self) -> io::Result<Relay> {
+    /// relay both streams, waiting for capacity in FIFO order. use
+    /// [RelayPermit::relay] if you reserved a slot before connecting.
+    pub async fn relay(self, upstream: Self) -> io::Result<RelayStats> {
         relay(self.into_std()?, upstream.into_std()?).await
     }
 }
 
-impl Ticket {
-    /// retain the credit through a cancelled upstream connect, including the
-    /// original socket poll completion. success transfers it to the caller.
+impl RelayPermit {
+    /// connect to `address` while keeping this permit reserved. if the future
+    /// is dropped mid-connect, the permit stays charged until the kernel poll
+    /// drains. on success, returns the connected stream and the permit.
     pub async fn connect(self, address: SocketAddr) -> io::Result<(TcpStream, Self)> {
-        let (socket, ticket) = TcpStream::opening(address, Some(self)).await?;
-        Ok((socket, ticket.unwrap()))
+        let (socket, permit) = TcpStream::opening(address, Some(self)).await?;
+        Ok((socket, permit.unwrap()))
     }
 
-    /// keep charging this socket while replaying an already consumed prefix.
+    /// write `bytes` to `socket` while keeping this permit reserved.
     pub async fn write_all(self, socket: &TcpStream, bytes: &[u8]) -> io::Result<Self> {
         Ok(socket.prefix(bytes, Some(self)).await?.unwrap())
     }

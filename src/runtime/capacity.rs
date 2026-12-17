@@ -37,7 +37,7 @@ pub struct Pressure {
     pub capacity: usize,
     /// current admission ceiling. zero after shutdown.
     pub limit: usize,
-    /// all outstanding tickets including running and draining work.
+    /// all outstanding permits including running and draining work.
     pub reserved: usize,
     /// submitted relays awaiting their last completion.
     pub running: usize,
@@ -71,12 +71,12 @@ impl Pressure {
 }
 
 /// a single-use credit for this issuer. cannot be cloned or used on another ring.
-pub struct Ticket {
+pub struct RelayPermit {
     owner: Issuer,
     guard: Option<Box<dyn Send>>,
 }
 
-impl Ticket {
+impl RelayPermit {
     /// keep an application resource alive through cancellation and kernel drain.
     pub fn holding(mut self, guard: impl Send + 'static) -> Self {
         self.guard = Some(Box::new((self.guard.take(), guard)));
@@ -88,7 +88,7 @@ impl Ticket {
     }
 }
 
-impl Drop for Ticket {
+impl Drop for RelayPermit {
     fn drop(&mut self) {
         self.owner.0.ledger.fetch_sub(1, AcqRel);
         self.owner.notify();
@@ -118,12 +118,12 @@ impl Issuer {
     }
 
     /// reserve without waiting. the limit and outstanding count change atomically.
-    pub fn try_reserve(&self) -> Option<Ticket> {
+    pub fn try_reserve(&self) -> Option<RelayPermit> {
         self.0
             .ledger
             .try_update(AcqRel, Acquire, |v| ((v & MASK) < (v >> SHIFT)).then_some(v + 1))
             .ok()
-            .map(|_| Ticket { owner: self.clone(), guard: None })
+            .map(|_| RelayPermit { owner: self.clone(), guard: None })
     }
 
     /// initial setup failure when the issuer had to use a fallback ring.
@@ -171,16 +171,16 @@ impl Issuer {
     }
 
     // plain relay() retains FIFO waiting. locking across the failed CAS and
-    // registration prevents a dropped remote ticket from losing the wakeup.
-    pub(super) fn poll(&self, id: u64, waker: &Waker) -> Option<Ticket> {
+    // registration prevents a dropped remote permit from losing the wakeup.
+    pub(super) fn poll(&self, id: u64, waker: &Waker) -> Option<RelayPermit> {
         let mut queue = self.0.waiting.lock().unwrap();
         if queue.first_key_value().is_none_or(|(&first, _)| first >= id)
-            && let Some(ticket) = self.try_reserve()
+            && let Some(permit) = self.try_reserve()
         {
             queue.remove(&id);
             drop(queue);
             self.notify();
-            Some(ticket)
+            Some(permit)
         } else {
             queue.insert(id, waker.clone());
             None

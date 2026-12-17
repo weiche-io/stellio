@@ -2,7 +2,7 @@
 //!
 //! [Runtime] owns one ring. [spawn] schedules local tasks, [time] supplies
 //! deadlines, and [net] provides nonblocking sockets. after protocol setup,
-//! [Ticket::relay] hands both directions to the selected driver.
+//! [RelayPermit::relay] hands both directions to the selected driver.
 //!
 //! ```no_run
 //! use stellio::{Runtime, issuer, net::{TcpListener, TcpStream}, time::timeout};
@@ -13,10 +13,10 @@
 //! Runtime::new()?.block_on(async {
 //!     let (client, _) = listener.accept().await?;
 //!     // reject excess load before creating an upstream socket.
-//!     let ticket = issuer().try_reserve()
+//!     let permit = issuer().try_reserve()
 //!         .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))?;
 //!     let server = timeout(Duration::from_secs(2), TcpStream::connect(upstream)).await??;
-//!     ticket.relay(client, server).await
+//!     permit.relay(client, server).await
 //! })??;
 //! # Ok(()) }
 //! ```
@@ -60,13 +60,15 @@ use std::io;
 pub use self::multishot::BufferStats;
 pub use self::pool::Driver;
 pub use self::runtime::{
-    Admission, Issuer, JoinError, Pressure, Runtime, Task, Ticket, issuer, relay, spawn,
-    time, yield_now,
+    Admission, Issuer, JoinError, Pressure, RelayPermit, Runtime, Task, issuer, relay,
+    spawn, time, yield_now,
 };
-/// expected loss of an established TCP peer during I/O or shutdown.
+
+/// return `true` when `error` represents an expected TCP peer close during I/O
+/// or shutdown (`ECONNRESET`, `ECONNABORTED`, `EPIPE`, or `ENOTCONN`).
 /// preserve the original error for callers. do not apply this classification
-/// to unrelated file operations, ring setup, timeouts or connection refusal.
-pub fn peer_closed(error: &io::Error) -> bool {
+/// to unrelated file operations, ring setup, timeouts, or connection refusal.
+pub fn is_peer_closed(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
         Some(libc::ECONNRESET | libc::ECONNABORTED | libc::EPIPE | libc::ENOTCONN)
@@ -159,34 +161,47 @@ trait Scheduler {
     fn pop(&mut self) -> (usize, Batch);
 }
 
-/// cumulative downstream counters at an issuer observation, not packet timestamps.
-/// upload includes data still in the pipe or receive buffers. download counts
-/// completed sends. the two EOF flags track the downstream read and write halves.
+/// cumulative counters from [RelayPermit::relay_observed], measured at the client
+/// socket. the EOF flags track its read and write halves independently.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RelayProgress {
+    /// bytes read from the client side (including buffered bytes not yet sent).
     pub upload: u64,
+    /// bytes sent to the client side from upstream.
     pub download: u64,
+    /// whether the client-to-upstream half has observed EOF.
     pub up_eof: bool,
+    /// whether the upstream-to-client half has finished.
     pub down_eof: bool,
+    /// total `io_uring` completions processed for this relay.
     pub completions: u64,
+    /// readiness waits on reads (splice drivers only).
     pub read_waits: u32,
+    /// readiness waits on writes (splice drivers only).
     pub write_waits: u32,
+    /// `ENOBUFS` events encountered (multishot driver only).
     pub starved: u64,
+    /// partial sends observed (multishot driver only).
     pub short_sends: u64,
-    /// one direction cannot read until its pending writes drain.
+    /// whether one direction is blocked waiting for pending writes to drain.
     pub backpressured: bool,
 }
 
-/// counts for the transfer phase of one full-duplex TCP connection.
+/// summary statistics returned when a full-duplex TCP relay completes.
 #[derive(Debug)]
-pub struct Relay {
+pub struct RelayStats {
+    /// bytes transferred from client to upstream.
     pub upload: u64,
+    /// bytes transferred from upstream to client.
     pub download: u64,
-    /// ring enters while active. concurrent relays share these calls.
+    /// `io_uring_enter` calls while this relay was active (shared with concurrent relays).
     pub enters: u64,
+    /// total `io_uring` completions processed for this relay.
     pub completions: u64,
+    /// readiness waits on reads (splice drivers only).
     pub read_waits: u32,
+    /// readiness waits on writes (splice drivers only).
     pub write_waits: u32,
-    /// upload and download stats for the BPF multishot path.
+    /// per-direction `[upload, download]` buffer stats for [Driver::Multishot].
     pub multishot: Option<[BufferStats; 2]>,
 }

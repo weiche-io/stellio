@@ -6,7 +6,7 @@ use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 
 use self::buffers::{Buffers, COUNT};
-use super::{MAX_RELAYS, Relay, bpf::Ring};
+use super::{MAX_RELAYS, RelayStats, bpf::Ring};
 
 const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/multishot.bpf.o"));
 
@@ -23,6 +23,7 @@ pub struct BufferStats {
     pub available: u16,
     /// requests terminated by ENOBUFS.
     pub starved: u64,
+    /// send completions that left part of the buffer to send again.
     pub short_sends: u64,
 }
 
@@ -202,7 +203,7 @@ impl Multishot {
         Ok((enters, state.completed != 0))
     }
 
-    pub fn pop(&mut self) -> io::Result<(usize, io::Result<Relay>)> {
+    pub fn pop(&mut self) -> io::Result<(usize, io::Result<RelayStats>)> {
         let state = self.ring.state();
         state.completed -= 1;
         let slot = state.done[state.completed as usize] as usize;
@@ -239,7 +240,7 @@ impl Multishot {
                 short_sends: lane.short_sends,
             })
         };
-        let report = Relay {
+        let report = RelayStats {
             upload: transfer.lanes[0].bytes,
             download: transfer.lanes[1].bytes,
             enters: 0,

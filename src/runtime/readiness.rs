@@ -7,11 +7,11 @@ use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 
 use super::super::{Control, Interest, POLL_CANCEL};
-use super::{Local, Ticket, current};
+use super::{Local, RelayPermit, current};
 
 struct Entry {
     socket: Rc<dyn AsRawFd>,
-    ticket: Option<Ticket>,
+    permit: Option<RelayPermit>,
     mask: u32,
     submitted: bool,
     waker: Option<Waker>,
@@ -51,7 +51,7 @@ impl Waits {
     pub fn finish(
         &mut self,
         control: &Control,
-    ) -> io::Result<(Option<Waker>, Option<Ticket>)> {
+    ) -> io::Result<(Option<Waker>, Option<RelayPermit>)> {
         let tag = control.completed;
         if tag == 0 {
             return Ok((None, None));
@@ -73,9 +73,9 @@ impl Waits {
         let waker = entry.waker.take();
         // retire the socket first and release application guards after
         // the caller has dropped its mutable borrow of the wait table.
-        let ticket =
-            if waker.is_none() { self.live.remove(&tag).unwrap().ticket } else { None };
-        Ok((waker, ticket))
+        let permit =
+            if waker.is_none() { self.live.remove(&tag).unwrap().permit } else { None };
+        Ok((waker, permit))
     }
 }
 
@@ -88,13 +88,13 @@ impl Registration {
     /// lend the reservation to this poll until the socket can safely move on.
     pub(crate) async fn holding(
         mut self,
-        ticket: Option<Ticket>,
-    ) -> io::Result<Option<Ticket>> {
-        if ticket.is_none() {
+        permit: Option<RelayPermit>,
+    ) -> io::Result<Option<RelayPermit>> {
+        if permit.is_none() {
             self.await?;
             return Ok(None);
         }
-        current().waits.borrow_mut().live.get_mut(&self.tag).unwrap().ticket = ticket;
+        current().waits.borrow_mut().live.get_mut(&self.tag).unwrap().permit = permit;
         (&mut self).await?;
         let guard = current()
             .waits
@@ -102,7 +102,7 @@ impl Registration {
             .live
             .get_mut(&self.tag)
             .unwrap()
-            .ticket
+            .permit
             .take();
         Ok(guard)
     }
@@ -139,7 +139,7 @@ pub fn wait(socket: Rc<impl AsRawFd + 'static>, events: i16) -> Registration {
         tag,
         Entry {
             socket,
-            ticket: None,
+            permit: None,
             mask: events as u32,
             submitted: false,
             waker: None,

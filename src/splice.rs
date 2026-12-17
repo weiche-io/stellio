@@ -3,7 +3,7 @@ use std::io;
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 
-use super::{Relay, RelayProgress};
+use super::{RelayProgress, RelayStats};
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -87,13 +87,13 @@ impl Batch {
         }
     }
 
-    pub fn report(&self) -> io::Result<Relay> {
+    pub fn report(&self) -> io::Result<RelayStats> {
         // keep the first socket error across cancellation of its sibling.
         if let Some(errno) = self.failed() {
             return Err(io::Error::from_raw_os_error(errno));
         }
         let [up, down] = &self.branches;
-        Ok(Relay {
+        Ok(RelayStats {
             upload: up.bytes,
             download: down.bytes,
             enters: 0,

@@ -4,8 +4,8 @@ use std::net::{Shutdown, TcpStream};
 
 use super::runtime::datagram::Streams;
 use super::{
-    Control, MAX_RELAYS, Relay, RelayProgress, Scheduler, bpf::Bpf, multishot::Multishot,
-    splice::Batch, user::User,
+    Control, MAX_RELAYS, RelayProgress, RelayStats, Scheduler, bpf::Bpf,
+    multishot::Multishot, splice::Batch, user::User,
 };
 
 /// the TCP relay driver selected at worker startup. inspect [super::Pressure::driver]
@@ -142,7 +142,7 @@ impl Pool {
     pub fn turn(
         &mut self,
         control: &mut Control,
-    ) -> io::Result<Option<(u64, io::Result<Relay>)>> {
+    ) -> io::Result<Option<(u64, io::Result<RelayStats>)>> {
         let result = self.advance(control);
         // a failed submission or unknown buffer cursor prevents slot reuse.
         if result.is_err() {
@@ -154,7 +154,7 @@ impl Pool {
     fn advance(
         &mut self,
         control: &mut Control,
-    ) -> io::Result<Option<(u64, io::Result<Relay>)>> {
+    ) -> io::Result<Option<(u64, io::Result<RelayStats>)>> {
         let (enters, completed) = match self.backend()? {
             Backend::Splice(driver, _) => driver.turn(control)?,
             Backend::Multishot(driver) => driver.turn(control)?,
@@ -174,7 +174,7 @@ impl Pool {
         let pending = self.slots[id].take().unwrap();
         self.free.push(id);
         let enters = self.enters - pending.before;
-        Ok(Some((pending.key, report.map(|r| Relay { enters, ..r }))))
+        Ok(Some((pending.key, report.map(|r| RelayStats { enters, ..r }))))
     }
 }
 

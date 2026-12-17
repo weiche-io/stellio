@@ -2,7 +2,7 @@
 //! ordinary futures are polled only in Rust, including on the BPF paths.
 mod capacity;
 pub mod datagram;
-pub use capacity::{Issuer, Pressure, Ticket, issuer};
+pub use capacity::{Issuer, Pressure, RelayPermit, issuer};
 mod notify;
 mod pressure;
 
