@@ -1,4 +1,11 @@
-//! nonblocking TCP and UDP on the current worker, including multishot recvmsg.
+//! nonblocking TCP and UDP on the current worker.
+//!
+//! - accept a connection with [TcpListener] or dial a peer with [TcpStream::connect].
+//!   use [TcpStream::relay] to forward both directions after protocol setup.
+//! - start with [UdpSocket] for individual datagrams. for batches, call
+//!   [UdpSocket::into_multishot] and drop each [Datagram] to recycle its buffer.
+//! - wrap a preconfigured socket in [PollSocket] to drive a poll-based protocol.
+//!
 //! a pending operation never lends a caller's slice to the kernel.
 mod poll;
 mod udp;
@@ -19,6 +26,7 @@ use super::{Relay, Ticket, relay};
 pub struct TcpListener(Rc<net::TcpListener>);
 
 impl TcpListener {
+    /// bind and listen on `address`. use port zero to let the kernel choose a port.
     pub fn bind(address: SocketAddr) -> io::Result<Self> {
         let socket =
             Socket::new(Domain::for_address(address), Type::STREAM, Some(Protocol::TCP))?;
@@ -37,11 +45,13 @@ impl TcpListener {
         Ok(Self(Rc::new(listener)))
     }
 
+    /// return the bound address, including the port chosen by the kernel.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.0.local_addr()
     }
 
-    /// cancellation while waiting leaves the next connection in the backlog.
+    /// wait for one connection and return the stream and its peer address.
+    /// cancelling a pending accept leaves the next connection in the backlog.
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let (stream, peer) = retry(&self.0, libc::POLLIN, || self.0.accept()).await?;
         Ok((TcpStream::from_std(stream)?, peer))
@@ -59,7 +69,7 @@ impl AsRawFd for TcpStream {
 }
 
 impl TcpStream {
-    /// connect to a resolved peer without blocking the issuer.
+    /// connect to a resolved peer without blocking the worker.
     pub async fn connect(address: SocketAddr) -> io::Result<Self> {
         Self::opening(address, None).await.map(|(stream, _)| stream)
     }
@@ -87,6 +97,7 @@ impl TcpStream {
         Ok((stream, ticket))
     }
 
+    /// take ownership of an established stream and put it in nonblocking mode.
     pub fn from_std(stream: net::TcpStream) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         Ok(Self(Rc::new(stream)))
@@ -97,24 +108,28 @@ impl TcpStream {
         PollSocket::from_rc(self.0)
     }
 
-    /// a recently cancelled poll can retain the old handle until its CQE.
-    /// it only observes readiness and cannot read or write application data.
+    /// return a nonblocking standard library stream. if a cancelled readiness
+    /// poll still holds the socket, this duplicates the file descriptor.
     pub fn into_std(self) -> io::Result<net::TcpStream> {
         Rc::try_unwrap(self.0).or_else(|stream| stream.try_clone())
     }
 
+    /// return the local address of this connection.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.0.local_addr()
     }
 
+    /// return the remote address of this connection.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.0.peer_addr()
     }
 
+    /// set `TCP_NODELAY`. enabling it disables Nagle's algorithm.
     pub fn set_nodelay(&self, enabled: bool) -> io::Result<()> {
         self.0.set_nodelay(enabled)
     }
 
+    /// shut down one or both directions. [`Shutdown::Write`] keeps reads open.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
         self.0.shutdown(how)
     }
@@ -124,14 +139,19 @@ impl TcpStream {
         wait(self.0.clone(), libc::POLLIN).await
     }
 
+    /// copy up to `buf.len()` bytes without consuming them. the next read
+    /// can still receive the same bytes.
     pub async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
         retry(&self.0, libc::POLLIN, || self.0.peek(buf)).await
     }
 
+    /// read into `buf` and return the byte count. zero for a nonempty buffer
+    /// indicates end of stream.
     pub async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         retry(&self.0, libc::POLLIN, || self.0.as_ref().read(buf)).await
     }
 
+    /// fill `buf` or return [`io::ErrorKind::UnexpectedEof`] on early EOF.
     /// cancellation can leave a consumed prefix in the caller's buffer.
     pub async fn read_exact(&self, mut buf: &mut [u8]) -> io::Result<()> {
         while !buf.is_empty() {
@@ -145,11 +165,13 @@ impl TcpStream {
         Ok(())
     }
 
+    /// write a prefix of `buf` and return the byte count. use [Self::write_all]
+    /// to retry short writes.
     pub async fn write(&self, buf: &[u8]) -> io::Result<usize> {
         retry(&self.0, libc::POLLOUT, || self.0.as_ref().write(buf)).await
     }
 
-    /// cancellation cannot undo an already written prefix.
+    /// write all of `buf`. cancellation cannot undo an already written prefix.
     pub async fn write_all(&self, buf: &[u8]) -> io::Result<()> {
         self.prefix(buf, None).await.map(drop)
     }

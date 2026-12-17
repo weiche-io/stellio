@@ -113,7 +113,7 @@ fn segmented_batches_and_metadata() -> io::Result<()> {
                 for expected in frame.chunks(if gro { 65536 } else { 1000 }) {
                     let packet = server.recv().await?;
                     assert_eq!(packet.payload(), expected);
-                    assert_eq!(packet.stride, expected.len().min(1000));
+                    assert_eq!(packet.segment_size, expected.len().min(1000));
                     assert_eq!(packet.peer.ip().to_canonical(), ip);
                     assert_eq!(packet.destination.map(|a| a.to_canonical()), Some(ip));
                     assert_eq!(packet.ecn, Some(0));
@@ -121,7 +121,7 @@ fn segmented_batches_and_metadata() -> io::Result<()> {
                 }
                 let plain = server.recv().await?;
                 assert_eq!(plain.payload(), b"plain");
-                assert_eq!(plain.stride, 5);
+                assert_eq!(plain.segment_size, 5);
                 assert!(server.recv().await?.payload().is_empty());
                 let reply = Transmit {
                     payload: plain.payload(),

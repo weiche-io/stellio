@@ -110,10 +110,10 @@ pub struct UdpReceiver {
 }
 
 impl UdpSocket {
-    /// register a private pool on the current worker. choose a power of two
-    /// from 1 to 64 buffers and 1 to 65536 payload bytes each. large frames
-    /// need room for every coalesced segment when UDP_GRO is enabled.
-    /// registration is per listener and independent of TCP relay capacity.
+    /// register a private buffer ring on the current worker. `buffer_count` must
+    /// be a power of two from 1 to 64, and `buffer_size` must be from 1 to 65536
+    /// bytes. large frames need room for every coalesced segment when `UDP_GRO` is
+    /// enabled. registration is per listener and independent of TCP relay capacity.
     /// call this inside [super::super::Runtime::block_on]. the ordinary
     /// single-packet API uses readiness and has no provided-buffer pool.
     ///
@@ -134,8 +134,8 @@ impl UdpSocket {
     ///         Transmit {
     ///             peer: Some(f.peer),
     ///             payload: f.payload(),
-    ///             segment_size: if f.stride < f.payload().len() {
-    ///                 NonZeroU16::new(f.stride as u16)
+    ///             segment_size: if f.segment_size < f.payload().len() {
+    ///                 NonZeroU16::new(f.segment_size as u16)
     ///             } else { None },
     ///         }
     ///     }).collect();
@@ -150,8 +150,12 @@ impl UdpSocket {
     /// })?
     /// # }
     /// ```
-    pub fn into_multishot(self, count: u16, payload: usize) -> io::Result<MultishotUdp> {
-        let receiver = UdpReceiver::new(self.0.clone(), count, payload)?;
+    pub fn into_multishot(
+        self,
+        buffer_count: u16,
+        buffer_size: usize,
+    ) -> io::Result<MultishotUdp> {
+        let receiver = UdpReceiver::new(self.0.clone(), buffer_count, buffer_size)?;
         Ok(MultishotUdp { receiver, socket: self })
     }
 }
@@ -159,11 +163,11 @@ impl UdpSocket {
 impl UdpReceiver {
     pub(super) fn new(
         socket: Rc<dyn AsRawFd>,
-        count: u16,
-        payload: usize,
+        buffer_count: u16,
+        buffer_size: usize,
     ) -> io::Result<Self> {
         Ok(Self {
-            inner: Receiver::new(socket, count, payload)?,
+            inner: Receiver::new(socket, buffer_count, buffer_size)?,
             deferred: None,
         })
     }
@@ -240,8 +244,8 @@ impl MultishotUdp {
         self.socket.close().await;
     }
 
-    /// request UDP_GRO before receiving. with GRO enabled, split payloads
-    /// at [Datagram::stride] and discard truncated frames. an unsupported
+    /// request `UDP_GRO` before receiving. with GRO enabled, split payloads
+    /// at [Datagram::segment_size] and discard truncated frames. an unsupported
     /// kernel returns an error and the socket remains usable without GRO.
     pub fn set_gro(&self, enabled: bool) -> io::Result<()> {
         self.option(libc::SOL_UDP, libc::UDP_GRO, enabled)

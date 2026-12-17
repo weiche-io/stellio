@@ -6,7 +6,7 @@ use socket2::SockAddr;
 
 use super::super::super::runtime::datagram::Selected;
 
-/// a worker-local receive buffer. dropping it returns the credit to its
+/// a worker-local receive buffer. dropping it returns the buffer credit to its
 /// listener. a GRO frame may contain several datagrams from the same peer.
 pub struct Datagram {
     selected: Selected,
@@ -14,11 +14,11 @@ pub struct Datagram {
     /// source address, including the port and IPv6 scope.
     pub peer: SocketAddr,
     /// datagram size within a GRO frame. the last datagram can be shorter.
-    /// an empty datagram has stride zero.
-    pub stride: usize,
-    /// the supplied payload capacity did not cover the complete message.
+    /// an empty datagram has segment size zero.
+    pub segment_size: usize,
+    /// the supplied buffer size did not cover the complete message.
     pub truncated: bool,
-    /// local destination from IP_PKTINFO or IPV6_PKTINFO, when requested.
+    /// local destination from `IP_PKTINFO` or `IPV6_PKTINFO`, when requested.
     pub destination: Option<IpAddr>,
     /// low two bits of the IP traffic class, when requested.
     pub ecn: Option<u8>,
@@ -56,7 +56,7 @@ impl Datagram {
             peer,
             len,
             truncated,
-            stride: meta.stride.unwrap_or(len),
+            segment_size: meta.stride.unwrap_or(len),
             destination: meta.destination,
             ecn: meta.ecn,
         })

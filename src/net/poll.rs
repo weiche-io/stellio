@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, ready};
 
 /// poll a nonblocking descriptor with one waiter per direction. clones
-/// share the socket but register independent wakers on the same issuer.
+/// share the socket but register independent wakers on the same worker.
 pub struct PollSocket<S> {
     socket: Rc<S>,
     read: Option<Registration>,
@@ -38,14 +38,18 @@ impl<S> PollSocket<S> {
 }
 
 impl<S: AsRawFd + 'static> PollSocket<S> {
-    /// start a multishot consumer on a preconfigured UDP socket. keep using
+    /// start a multishot receive stream on a preconfigured UDP socket. keep using
     /// this wrapper and its clones for writes, including independent writable
     /// polls. the receiver holds the original socket and any associated guard
     /// through the terminal CQE. use only one reader per socket.
     ///
     /// the buffer limits are the same as [super::UdpSocket::into_multishot].
-    pub fn udp_receiver(&self, count: u16, payload: usize) -> io::Result<UdpReceiver> {
-        UdpReceiver::new(self.socket.clone(), count, payload)
+    pub fn udp_receiver(
+        &self,
+        buffer_count: u16,
+        buffer_size: usize,
+    ) -> io::Result<UdpReceiver> {
+        UdpReceiver::new(self.socket.clone(), buffer_count, buffer_size)
     }
 
     /// retry a nonblocking read after each readiness notification.
