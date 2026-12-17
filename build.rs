@@ -17,7 +17,7 @@ fn compile(name: &str) {
         .arg("-o")
         .arg(object)
         .status()
-        .expect("install clang with the BPF target (on NixOS use nix-shell)");
+        .expect("install clang with the BPF target (on NixOS use nix develop)");
     // a stale object could use a different shared memory layout.
     assert!(status.success(), "failed to compile {name}.bpf.c");
 }

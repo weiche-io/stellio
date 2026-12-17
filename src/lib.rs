@@ -38,7 +38,8 @@
 //!
 //! the BPF driver targets linux 7.3 with BTF and CONFIG_IO_URING_BPF_OPS.
 //! both drivers build with clang's BPF target, linux headers, libbpf,
-//! libelf and zlib. on NixOS use `nix-shell --run 'cargo test'`.
+//! libelf and zlib. from the repository root, run `nix develop` to load
+//! the pinned toolchain or `nix develop -c cargo test` to run the tests.
 
 #[cfg(not(target_os = "linux"))]
 compile_error!("stellio requires linux io_uring");
