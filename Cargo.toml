@@ -3,6 +3,7 @@ name = "stellio"
 version = "0.1.0"
 edition = "2024"
 description = "a Linux io_uring runtime with BPF continuations"
+license = "MIT"
 publish = false
 
 [dependencies]
