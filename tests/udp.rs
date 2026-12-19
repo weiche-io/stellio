@@ -218,31 +218,69 @@ fn protocol_socket_keeps_its_guard() -> io::Result<()> {
 #[test]
 fn simultaneous_listeners_and_worker_drop() -> io::Result<()> {
     use futures::future::try_join_all;
+    for index in [0, 1, 3] {
+        let mut worker = Runtime::for_worker(1, index, 4)?;
+        eprintln!("udp teardown on {:?}", worker.handle().pressure().driver);
+        let (mut servers, retained) =
+            worker.block_on(timeout(Duration::from_secs(5), async {
+                let clients =
+                    [UdpSocket::bind((V4, 0).into())?, UdpSocket::bind((V6, 0).into())?];
+                let mut servers = Vec::new();
+                // exceed both the command and CQE batches with independent groups.
+                for i in 0..24 {
+                    let client = &clients[i % 2];
+                    let addr = (client.local_addr()?.ip(), 0);
+                    let server = UdpSocket::bind(addr.into())?.into_multishot(4, 2048)?;
+                    client.send_to(&[i as u8], server.local_addr()?).await?;
+                    servers.push(server);
+                }
+                let packets = try_join_all(servers.iter_mut().map(|s| s.recv())).await?;
+                Ok::<_, io::Error>((servers, packets))
+            }))???;
+        let addresses = servers
+            .iter()
+            .map(|s| s.local_addr())
+            .collect::<io::Result<Vec<_>>>()?;
+        // leave both queued cancellations and live receives on the same worker.
+        servers.truncate(18);
+        drop(worker);
+        drop(servers);
+        for (i, addr) in addresses.into_iter().enumerate() {
+            // the first bind must succeed on every port, even with a retained packet.
+            let _listener = UdpSocket::bind(addr)?;
+            assert_eq!(retained[i].payload(), &[i as u8]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn worker_drop_skips_unsubmitted_receives_and_tasks() -> io::Result<()> {
+    use futures::FutureExt;
     let mut worker = Runtime::with_capacity(1)?;
-    let (servers, retained) =
+    let socket = std::net::UdpSocket::bind((V6, 0))?;
+    let sender = std::net::UdpSocket::bind((V6, 0))?;
+    let (armed, queued, task) =
         worker.block_on(timeout(Duration::from_secs(5), async {
-            let client = UdpSocket::bind((V6, 0).into())?;
-            let mut servers = Vec::new();
-            // exceed the command and CQE batches with independent buffer groups.
-            for i in 0..24u8 {
-                let server = UdpSocket::bind((V6, 0).into())?.into_multishot(4, 2048)?;
-                client.send_to(&[i], server.local_addr()?).await?;
-                servers.push(server);
-            }
-            let packets = try_join_all(servers.iter_mut().map(|s| s.recv())).await?;
-            for (i, packet) in packets.iter().enumerate() {
-                // even identical bid numbers on different listeners refer to private data.
-                assert_eq!(packet.payload(), &[i as u8]);
-            }
-            // leave all the multishots armed across the root return.
-            Ok::<_, io::Error>((servers, packets))
+            let mut armed = UdpSocket::bind((V6, 0).into())?.into_multishot(4, 512)?;
+            sender.send_to(b"arm", armed.local_addr()?)?;
+            armed.recv().await?;
+
+            let mut queued =
+                UdpSocket::from_std(socket.try_clone()?)?.into_multishot(4, 512)?;
+            // queue a second receive without giving the worker a submission turn.
+            assert!(queued.recv().now_or_never().is_none());
+            sender.send_to(b"keep", socket.local_addr()?)?;
+            Ok::<_, io::Error>((armed, queued, stellio::spawn(async {})))
         }))???;
     drop(worker);
-    let addr = servers[0].local_addr()?;
-    drop(servers);
-    UdpSocket::bind(addr)?;
-    // cancellation at worker destruction cannot invalidate outstanding payloads.
-    assert_eq!(retained[23].payload(), &[23]);
+    drop((armed, queued));
+    // draining the armed listener must neither steal the other socket's
+    // datagram nor run a task scheduled just before the root returned.
+    let mut buf = [0; 4];
+    assert_eq!(socket.recv(&mut buf)?, 4);
+    assert_eq!(&buf, b"keep");
+    assert_eq!(futures::executor::block_on(task), Err(stellio::JoinError));
     Ok(())
 }
 

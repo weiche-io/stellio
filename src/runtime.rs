@@ -94,6 +94,11 @@ impl Local {
 /// drive it. spawned tasks persist between calls to [Runtime::block_on] and
 /// are cancelled when the runtime is dropped.
 ///
+/// dropping the runtime drives cancellation of outstanding multishot UDP
+/// receives without polling tasks. the drain has a one-second deadline.
+/// for an explicit port handoff, await [super::net::MultishotUdp::close]
+/// while the runtime is still running.
+///
 /// ```no_run
 /// use stellio::{Runtime, spawn, time::sleep};
 /// use std::time::Duration;
@@ -119,6 +124,9 @@ pub struct Runtime {
 impl Drop for Runtime {
     fn drop(&mut self) {
         self.local.handle.close();
+        // keep the clock and the issuer alive until the kernel releases UDP
+        // listeners. pool retirement still cancels requests on a broken ring.
+        let _ = self.drain_udp();
     }
 }
 

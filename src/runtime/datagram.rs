@@ -8,12 +8,13 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use io_uring::cqueue;
 
 use self::buffers::Buffers;
 use super::super::{Control, Interest, Packet, UDP_TAG, uring};
-use super::{Local, current};
+use super::{Local, Runtime, current};
 
 #[derive(PartialEq)]
 enum State {
@@ -49,12 +50,15 @@ impl Streams {
             let Some(tag) = self.pending.pop_front() else { break };
             // a final CQE or an early drop can retire a queued command.
             let Some(entry) = self.live.get_mut(&tag) else { continue };
-            let fd = if entry.state == State::Closing {
-                -1
-            } else {
-                entry.state = State::Armed;
-                self.armed += 1;
-                entry.socket.as_raw_fd()
+            let fd = match entry.state {
+                State::Closing => -1,
+                State::Queued => {
+                    entry.state = State::Armed;
+                    self.armed += 1;
+                    entry.socket.as_raw_fd()
+                }
+                // the terminal CQE can overtake a shutdown cancellation.
+                _ => continue,
             };
             control.polls[control.count as usize] = Interest {
                 tag,
@@ -67,27 +71,30 @@ impl Streams {
         (self.armed != 0, !self.pending.is_empty())
     }
 
+    fn completion(&mut self, cqe: Packet) -> io::Result<(&mut Entry, bool)> {
+        // only the original recvmsg's terminal CQE retires an armed request.
+        let entry = self
+            .live
+            .get_mut(&cqe.tag)
+            .ok_or_else(|| io::Error::other("unknown recvmsg completion"))?;
+        let closing = entry.state == State::Closing;
+        if !cqueue::more(cqe.flags) {
+            self.armed -= 1;
+            entry.state = State::Idle;
+        }
+        Ok((entry, closing))
+    }
+
     fn finish(
         &mut self,
         fd: BorrowedFd<'_>,
         cqe: Packet,
     ) -> io::Result<(Option<Waker>, Option<Entry>)> {
-        // a terminal completion is the only point at which the group can move.
-        let entry = self
-            .live
-            .get_mut(&cqe.tag)
-            .ok_or_else(|| io::Error::other("unknown recvmsg completion"))?;
-        let terminal = !cqueue::more(cqe.flags);
-        if terminal {
-            self.armed -= 1;
-        }
-        if entry.state == State::Closing {
+        let (entry, closing) = self.completion(cqe)?;
+        if closing {
             // ignore racing packets. the entire group is about to retire.
-            let retired = terminal.then(|| self.remove(fd, cqe.tag));
+            let retired = (!cqueue::more(cqe.flags)).then(|| self.remove(fd, cqe.tag));
             return Ok((None, retired));
-        }
-        if terminal {
-            entry.state = State::Idle;
         }
         let selected = cqueue::buffer_select(cqe.flags)
             .map(|bid| entry.buffers.select(bid, cqe.result.max(0) as usize))
@@ -112,6 +119,18 @@ impl Streams {
         entry
     }
 
+    fn stop(&mut self) {
+        // discard unsubmitted receives, preserving cancellations already queued.
+        self.pending
+            .retain(|tag| self.live.get(tag).is_some_and(|e| e.state == State::Closing));
+        for (&tag, entry) in &mut self.live {
+            if entry.state == State::Armed {
+                entry.state = State::Closing;
+                self.pending.push_back(tag);
+            }
+        }
+    }
+
     pub fn quiesce(&self, fd: BorrowedFd<'_>) {
         for (&tag, entry) in &self.live {
             if matches!(entry.state, State::Armed | State::Closing)
@@ -121,6 +140,32 @@ impl Streams {
                 std::mem::forget(entry.buffers.clone());
             }
         }
+    }
+}
+
+impl Runtime {
+    pub(super) fn drain_udp(&mut self) -> io::Result<()> {
+        let mut pool = self.local.pool.borrow_mut();
+        if pool.streams.armed == 0 {
+            return Ok(());
+        }
+        pool.streams.stop();
+        // DEFER_TASKRUN can leave the socket reference on the issuer's work
+        // list after sync cancel. drive the ring without polling user futures.
+        // a missing completion on a failed ring must not hang the destructor.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while pool.streams.armed != 0 && Instant::now() < deadline {
+            self.clock.arm(Some(deadline))?;
+            let control = &mut self.clock.control;
+            pool.streams.prepare(control);
+            pool.turn(control)?;
+            // keep guards and buffers owned by the pool until the borrow ends.
+            for &packet in &control.packets[..control.received as usize] {
+                pool.streams.completion(packet)?;
+            }
+            self.clock.consume()?;
+        }
+        Ok(())
     }
 }
 
