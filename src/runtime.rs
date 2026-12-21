@@ -15,11 +15,11 @@ pub use self::relay::{Admission, relay};
 pub use self::task::{JoinError, Task, spawn, yield_now};
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io;
 use std::pin::pin;
 use std::rc::{Rc, Weak};
-use std::task::{Poll, Waker};
+use std::task::Poll;
 use std::time::Instant;
 
 use self::notify::{Clock, Ready};
@@ -50,7 +50,7 @@ struct Local {
     ready: Ready,
     next: Cell<u64>,
     tasks: Tasks,
-    timers: RefCell<BTreeMap<(Instant, u64), Waker>>,
+    timers: RefCell<time::Timers>,
     relays: RefCell<HashMap<u64, Completion>>,
 }
 
@@ -63,25 +63,21 @@ impl Local {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        self.timers
-            .borrow()
-            .first_key_value()
-            .map(|(&(deadline, _), _)| deadline)
+        self.timers.borrow().next_deadline()
     }
 
     fn expire(&self) {
+        let Some(deadline) = self.next_deadline() else { return };
         let now = Instant::now();
         // expedited timers bypass a burst of new connections. reserve at
         // least half the small task budget for ordinary FIFO progress.
-        if self.next_deadline().is_some_and(|t| t <= now) {
+        if deadline <= now {
             self.ready.prioritize(|| {
                 for _ in 0..4 {
-                    let mut timers = self.timers.borrow_mut();
-                    if !timers.first_key_value().is_some_and(|(&(t, _), _)| t <= now) {
+                    // a waker can drop another timer. release the borrow first.
+                    let Some(waker) = self.timers.borrow_mut().pop_due(now) else {
                         break;
-                    }
-                    let (_, waker) = timers.pop_first().unwrap();
-                    drop(timers);
+                    };
                     waker.wake();
                 }
             });
