@@ -1,13 +1,17 @@
-//! the ready queue is the only part shared with remote wakers.
+//! the issuer owns the ready FIFO. only foreign wakers use the inbox.
+use std::cell::{RefCell, RefMut};
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{
+    AtomicBool, AtomicU8,
+    Ordering::{AcqRel, Acquire},
+};
+use std::sync::{Arc, Weak, mpsc};
 use std::task::Wake;
 use std::time::{Duration, Instant};
 
-use super::super::Control;
+use super::{super::Control, CURRENT};
 
 fn own(fd: i32) -> io::Result<OwnedFd> {
     // successful eventfd and timerfd calls each transfer a fresh descriptor.
@@ -17,20 +21,27 @@ fn own(fd: i32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-#[derive(Default)]
-struct Queue {
-    tasks: VecDeque<(Arc<Signal>, Instant)>,
-    sleeping: bool,
-}
+type Entry = (Arc<Signal>, Instant);
 
 pub struct Ready {
-    queue: Mutex<Queue>,
+    local: RefCell<VecDeque<Entry>>,
+    inbox: mpsc::Receiver<Entry>,
+    remote: Arc<Remote>,
+}
+
+const RUNNING: u8 = 0;
+const NOTIFIED: u8 = 1;
+const SLEEPING: u8 = 2;
+
+struct Remote {
+    sender: mpsc::Sender<Entry>,
+    state: AtomicU8,
     event: OwnedFd,
 }
 
 pub struct Signal {
     pub id: u64,
-    ready: Weak<Ready>,
+    remote: Weak<Remote>,
     queued: AtomicBool,
 }
 
@@ -40,55 +51,121 @@ impl Wake for Signal {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        // coalesce duplicate wakes. stale wakers cannot retain the runtime.
-        if self.queued.swap(true, Ordering::AcqRel) {
+        // coalesce both paths, including wakes racing the next poll.
+        if self.queued.swap(true, AcqRel) {
             return;
         }
-        if let Some(ready) = self.ready.upgrade() {
-            let mut queue = ready.queue.lock().unwrap();
-            queue.tasks.push_back((self.clone(), Instant::now()));
-            if std::mem::take(&mut queue.sleeping) {
-                ready.interrupt();
+        let queued = Instant::now();
+        // another runtime may be driving this thread between block_on calls.
+        // the weak reference keeps the address unique even after shutdown.
+        let local = CURRENT.try_with(|current| {
+            let Some(owner) = current.borrow().upgrade() else { return false };
+            if self.remote.as_ptr() != Arc::as_ptr(&owner.ready.remote) {
+                return false;
             }
+            owner.ready.queue().push_back((self.clone(), queued));
+            true
+        });
+        if matches!(local, Ok(true)) {
+            return;
+        }
+        // publish after sending. only the first wake of a parked issuer
+        // needs to interrupt the ring.
+        if let Some(remote) = self.remote.upgrade()
+            && remote.sender.send((self.clone(), queued)).is_ok()
+            && remote.state.swap(NOTIFIED, AcqRel) == SLEEPING
+        {
+            remote.interrupt();
         }
     }
 }
 
 impl Ready {
-    pub fn new() -> io::Result<Arc<Self>> {
+    pub fn new() -> io::Result<Self> {
         let event =
             own(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
-        Ok(Arc::new(Self { queue: Mutex::default(), event }))
+        let (sender, inbox) = mpsc::channel();
+        Ok(Self {
+            local: RefCell::default(),
+            inbox,
+            remote: Arc::new(Remote { sender, state: RUNNING.into(), event }),
+        })
     }
 
-    pub fn signal(self: &Arc<Self>, id: u64) -> Arc<Signal> {
+    pub fn signal(&self, id: u64) -> Arc<Signal> {
         Arc::new(Signal {
             id,
-            ready: Arc::downgrade(self),
+            remote: Arc::downgrade(&self.remote),
             queued: false.into(),
         })
     }
 
+    fn queue(&self) -> RefMut<'_, VecDeque<Entry>> {
+        // import earlier remote wakes before appending local work. a busy
+        // self-waker must never postpone the inbox until the worker parks.
+        let mut queue = self.local.borrow_mut();
+        if self.remote.state.load(Acquire) == NOTIFIED {
+            // clear before draining so a racing sender can notify us again.
+            self.remote.state.swap(RUNNING, AcqRel);
+            queue.extend(self.inbox.try_iter());
+        }
+        queue
+    }
+
     pub fn prioritize(&self, wake: impl FnOnce()) {
-        // the issuer is the sole consumer. only appends are possible while
-        // these wakers run, including remote notifications racing a timer.
-        let pending = self.queue.lock().unwrap().tasks.len();
+        // only appends are possible while the timer wakers run.
+        let pending = self.queue().len();
         wake();
         if pending > 0 {
-            let mut queue = self.queue.lock().unwrap();
-            let added = queue.tasks.len() - pending;
-            queue.tasks.rotate_right(added);
+            let mut queue = self.queue();
+            let added = queue.len() - pending;
+            queue.rotate_right(added);
         }
     }
 
     pub fn pop(&self) -> Option<(Arc<Signal>, Instant, usize)> {
-        let mut queue = self.queue.lock().unwrap();
-        let (signal, queued) = queue.tasks.pop_front()?;
+        let mut queue = self.queue();
+        let (signal, queued) = queue.pop_front()?;
         // acquire even a coalesced wake before the future is polled.
-        signal.queued.swap(false, Ordering::AcqRel);
-        Some((signal, queued, queue.tasks.len()))
+        signal.queued.swap(false, AcqRel);
+        Some((signal, queued, queue.len()))
     }
 
+    pub fn prepare(&self, active: bool, more: bool) -> Option<Turn<'_>> {
+        // either a sender has already published NOTIFIED and we cannot
+        // park, or its swap observes SLEEPING and writes eventfd.
+        if !more
+            && self.local.borrow().is_empty()
+            && self
+                .remote
+                .state
+                .compare_exchange(RUNNING, SLEEPING, AcqRel, Acquire)
+                .is_ok()
+        {
+            return Some(Turn(Some(&self.remote)));
+        }
+        if active {
+            // a hot local task still owes the ring a nonblocking turn.
+            self.remote.interrupt();
+            return Some(Turn(None));
+        }
+        None
+    }
+}
+
+pub struct Turn<'a>(Option<&'a Remote>);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        // disarm even on timer or ring errors. never erase a notification
+        // that arrived while returning from the kernel.
+        if let Some(remote) = self.0 {
+            let _ = remote.state.compare_exchange(SLEEPING, RUNNING, AcqRel, Acquire);
+        }
+    }
+}
+
+impl Remote {
     fn interrupt(&self) {
         let one = 1u64;
         loop {
@@ -104,21 +181,6 @@ impl Ready {
                 _ => unreachable!("live eventfd rejected a wake"),
             }
         }
-    }
-
-    pub fn prepare(&self, active: bool, more: bool) -> bool {
-        // serialize the empty check with remote notifications before parking.
-        let mut queue = self.queue.lock().unwrap();
-        queue.sleeping = !more && queue.tasks.is_empty();
-        if !queue.sleeping && active {
-            // a hot local task still owes the ring a nonblocking turn.
-            self.interrupt();
-        }
-        queue.sleeping || active
-    }
-
-    pub fn resume(&self) {
-        self.queue.lock().unwrap().sleeping = false;
     }
 }
 
@@ -136,7 +198,7 @@ impl Clock {
                 libc::TFD_CLOEXEC | libc::TFD_NONBLOCK,
             )
         })?;
-        let fd = [ready.event.as_raw_fd(), timer.as_raw_fd()];
+        let fd = [ready.remote.event.as_raw_fd(), timer.as_raw_fd()];
         Ok(Self {
             timer,
             next: None,

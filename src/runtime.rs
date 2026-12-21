@@ -19,7 +19,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::pin::pin;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Instant;
 
@@ -48,7 +47,7 @@ struct Local {
     pool: RefCell<Pool>,
     handle: Handle,
     waits: RefCell<readiness::Waits>,
-    ready: Arc<Ready>,
+    ready: Ready,
     next: Cell<u64>,
     tasks: RefCell<HashMap<u64, Runnable>>,
     timers: RefCell<BTreeMap<(Instant, u64), Waker>>,
@@ -265,14 +264,14 @@ impl Runtime {
             let active = udp
                 || local.pool.borrow().available() < self.capacity
                 || local.waits.borrow().active();
-            if !local.ready.prepare(active, more) {
+            let Some(turn) = local.ready.prepare(active, more) else {
                 continue;
-            }
+            };
             self.clock.arm(next)?;
             let begin = Instant::now();
             self.monitor.begin(&mut self.clock.control.probe, begin);
             let result = local.pool.borrow_mut().turn(&mut self.clock.control);
-            local.ready.resume();
+            drop(turn);
             let result = result?;
             self.monitor
                 .finish(&mut self.clock.control.probe, begin, Instant::now());
