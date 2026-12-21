@@ -132,6 +132,8 @@ struct Control {
     probe: Probe,
     packets: [Packet; 16],
     received: u32,
+    // the BPF loop can advance a nonblocking turn from poll to drain.
+    mode: u32,
 }
 
 // keep the layout in sync with struct probe in loop.h.

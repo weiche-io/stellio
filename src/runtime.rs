@@ -252,7 +252,7 @@ impl Runtime {
             let Some(turn) = local.ready.prepare(active, more) else {
                 continue;
             };
-            self.clock.arm(next)?;
+            self.clock.arm(next, turn.nonblocking())?;
             let begin = Instant::now();
             self.monitor.begin(&mut self.clock.control.probe, begin);
             let result = local.pool.borrow_mut().turn(&mut self.clock.control);

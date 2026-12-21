@@ -21,6 +21,7 @@ impl User {
         let ring = IoUring::builder()
             .setup_single_issuer()
             .setup_defer_taskrun()
+            .setup_taskrun_flag()
             .setup_no_sqarray()
             .build(2 * MAX_RELAYS as u32 + 2)?;
         Ok(Self {
@@ -262,8 +263,16 @@ impl User {
             if control.received != 0 {
                 break;
             }
+            if control.mode != 0 {
+                // a deferred completion may need GETEVENTS even with an
+                // empty SQ. submit_and_wait(0) honors TASKRUN and overflow.
+                let sq = self.ring.submission();
+                if sq.is_empty() && !sq.taskrun() && !sq.cq_overflow() {
+                    break;
+                }
+            }
             enters += 1;
-            match self.ring.submit_and_wait(1) {
+            match self.ring.submit_and_wait(usize::from(control.mode == 0)) {
                 Ok(_) => (),
                 // the SQ head records which entries were actually consumed.
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => (),

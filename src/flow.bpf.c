@@ -149,9 +149,7 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 		n = cqe->res;
 		++*head;
 	} else {
-		/* task work may wake the loop before publishing any CQEs */
-		wait->cq_wait_idx = *head + 1;
-		return IOU_LOOP_CONTINUE;
+		return next_step(&pool.control, head, tail, wait, 0);
 	}
 
 	/* the admission stack lives in a userspace-writable BPF map */
@@ -226,8 +224,7 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 		if (done == pool.goal)
 			return stopped(&pool.control, head, tail);
 	}
-	wait->cq_wait_idx = *head + !queued;
-	return IOU_LOOP_CONTINUE;
+	return next_step(&pool.control, head, tail, wait, queued);
 }
 
 SEC(".struct_ops.link")

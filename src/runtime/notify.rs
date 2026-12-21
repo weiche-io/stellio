@@ -170,16 +170,18 @@ impl Ready {
         {
             return Some(Turn(Some(&self.remote)));
         }
-        if active {
-            // a hot local task still owes the ring a nonblocking turn.
-            self.remote.interrupt();
-            return Some(Turn(None));
-        }
-        None
+        // local work needs no interrupt. service active I/O without parking.
+        active.then_some(Turn(None))
     }
 }
 
 pub struct Turn<'a>(Option<&'a Remote>);
+
+impl Turn<'_> {
+    pub fn nonblocking(&self) -> bool {
+        self.0.is_none()
+    }
+}
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
@@ -232,7 +234,13 @@ impl Clock {
         })
     }
 
-    pub fn arm(&mut self, deadline: Option<Instant>) -> io::Result<()> {
+    pub fn arm(
+        &mut self,
+        deadline: Option<Instant>,
+        nonblocking: bool,
+    ) -> io::Result<()> {
+        // reset the mode on every enter, even when the deadline is unchanged.
+        self.control.mode = u32::from(nonblocking);
         // an unchanged earliest deadline needs no new syscall.
         if deadline != self.next {
             let delay = deadline.map_or(Duration::ZERO, |t| {
@@ -340,6 +348,33 @@ mod tests {
             }
             Poll::Pending
         }))
+    }
+
+    #[test]
+    fn local_turns_leave_eventfd_for_remote_wakers() -> io::Result<()> {
+        let ready = Ready::new()?;
+        let mut clock = Clock::new(&ready)?;
+        let mut event = std::fs::File::from(ready.remote.event.try_clone()?);
+        for backlog in [true, false] {
+            // either more commands or a runnable task rules out sleep.
+            if !backlog {
+                ready.schedule(1, None);
+            }
+            let turn = ready.prepare(true, backlog).unwrap();
+            clock.arm(None, turn.nonblocking())?;
+            assert_eq!(clock.control.mode, 1);
+            assert_eq!(ready.remote.state.load(Acquire), RUNNING);
+            // an artificial interrupt would leave the counter readable.
+            let read = event.read(&mut [0; 8]);
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        }
+        ready.pop().unwrap();
+        // an unchanged deadline must not carry polling into the idle turn.
+        let turn = ready.prepare(true, false).unwrap();
+        clock.arm(None, turn.nonblocking())?;
+        assert_eq!(clock.control.mode, 0);
+        assert_eq!(ready.remote.state.load(Acquire), SLEEPING);
+        Ok(())
     }
 
     #[test]

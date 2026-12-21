@@ -223,4 +223,21 @@ int main(void)
 		assert(!post(CANCEL + i, -ENOENT, 0));
 	assert(post(CANCEL + 3, 0, 0) && !pool.control.probe.stalled);
 	assert(pool.control.probe.data == 2 * COUNT + 2);
+
+	/* a busy issuer polls once for deferred work on an empty CQ. deliver
+	 * a receive between callbacks and require the send before returning. */
+	start();
+	pool.control = (struct control){
+		.armed = 3, .budget = 16, .mode = TURN_POLL,
+	};
+	struct iou_loop_params wait = {};
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
+	assert(wait.cq_wait_idx == ring.head);
+	assert(post(RX, 10, MORE | BID(0)) == IOU_LOOP_STOP);
+	assert(submitted == 1 && sq[0].opcode == IORING_OP_SEND && sq[0].len == 10);
+	assert(!pool.fatal && !pool.control.probe.left && pool.control.probe.data == 1);
+
+	/* switch back to waiting after the runnable queue drains. */
+	pool.control.mode = TURN_WAIT;
+	assert(!tick() && !submitted);
 }

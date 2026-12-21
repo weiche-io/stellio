@@ -155,9 +155,9 @@ impl Runtime {
         // a missing completion on a failed ring must not hang the destructor.
         let deadline = Instant::now() + Duration::from_secs(1);
         while pool.streams.armed != 0 && Instant::now() < deadline {
-            self.clock.arm(Some(deadline))?;
+            let (_, more) = pool.streams.prepare(&mut self.clock.control);
+            self.clock.arm(Some(deadline), more)?;
             let control = &mut self.clock.control;
-            pool.streams.prepare(control);
             pool.turn(control)?;
             // keep guards and buffers owned by the pool until the borrow ends.
             for &packet in &control.packets[..control.received as usize] {

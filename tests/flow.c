@@ -244,4 +244,27 @@ int main(void)
 	assert(!complete(-EAGAIN) && pool.control.probe.stalled == 1);
 	assert(complete(-ECANCELED) && !pool.control.probe.stalled);
 	assert(pool.control.probe.data == 1 && job.error == -ECANCELED);
+
+	/* a nonblocking admission must submit both lanes without requesting
+	 * a CQE between them, then return even if neither socket is ready. */
+	pool = (struct scheduler){
+		.queued = 1, .goal = 1,
+		.control = { .armed = 3, .budget = 16, .mode = TURN_POLL },
+	};
+	work = (struct batch){ .branches = { stream(), stream() } };
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
+	assert(wait.cq_wait_idx == ring.head && pool.queued == 1);
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
+	assert(job.pending && peer->pending && !pool.queued && !pool.fatal);
+
+	/* an empty CQ still needs one pass through deferred task work.
+	 * a second empty observation must not spin through the entire budget. */
+	pool.control.mode = TURN_POLL;
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
+	assert(wait.cq_wait_idx == ring.head);
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
+	assert(pool.control.budget && !pool.control.probe.left);
+	pool.control.mode = TURN_WAIT;
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
+	assert(wait.cq_wait_idx == ring.head + 1);
 }

@@ -314,8 +314,7 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 		if (ret != submit)
 			return fatal(ret < 0 ? ret : -EIO);
 	}
-	wait->cq_wait_idx = *head + !queued;
-	return IOU_LOOP_CONTINUE;
+	return next_step(&pool.control, head, tail, wait, queued);
 }
 
 SEC(".struct_ops.link")

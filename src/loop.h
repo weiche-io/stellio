@@ -48,6 +48,8 @@ struct probe {
 	__u32 prev, older, taken, data, carried, twice, left, stalled;
 };
 
+enum { TURN_WAIT, TURN_POLL, TURN_DRAIN };
+
 struct control {
 	__s32 fd[2];
 	__u32 armed, budget;
@@ -57,7 +59,7 @@ struct control {
 	__u64 completed;
 	struct probe probe;
 	struct packet packets[POLL_BATCH];
-	__u32 received;
+	__u32 received, mode;
 };
 
 /* consume control events too. only payload counts toward data backlog. */
@@ -81,6 +83,21 @@ static __noinline int stopped(struct control *c, __u32 *head, __u32 *tail)
 {
 	c->probe.left = *tail - *head;
 	return IOU_LOOP_STOP;
+}
+
+/* deferred task work runs between callbacks, even when the CQ starts
+ * empty. give it one immediate pass before returning to a busy issuer.
+ * never stop while an admission still needs its first submission. */
+static __always_inline int next_step(struct control *c, __u32 *head, __u32 *tail,
+				    struct iou_loop_params *wait, __u32 queued)
+{
+	if (c->mode == TURN_POLL)
+		c->mode = TURN_DRAIN;
+	else if (c->mode == TURN_DRAIN && !queued && *head == *tail)
+		return stopped(c, head, tail);
+
+	wait->cq_wait_idx = *head + (!queued && c->mode == TURN_WAIT);
+	return IOU_LOOP_CONTINUE;
 }
 
 /* return -1 to continue the ordinary relay step, or a loop action.
