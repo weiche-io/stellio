@@ -8,7 +8,7 @@ use std::sync::atomic::{
     Ordering::{AcqRel, Acquire},
 };
 use std::sync::{Arc, Weak, mpsc};
-use std::task::Wake;
+use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use super::{super::Control, CURRENT};
@@ -21,7 +21,13 @@ fn own(fd: i32) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-type Entry = (Arc<Signal>, Instant);
+#[derive(Clone, Copy)]
+pub struct Key {
+    pub slot: Option<usize>,
+    pub id: u64,
+}
+
+type Entry = (Key, Instant);
 
 pub struct Ready {
     local: RefCell<VecDeque<Entry>>,
@@ -39,8 +45,27 @@ struct Remote {
     event: OwnedFd,
 }
 
-pub struct Signal {
-    pub id: u64,
+/// keep both handles on the issuer so a poll never clones an Arc.
+pub struct Registration {
+    signal: Arc<Signal>,
+    pub waker: Waker,
+}
+
+impl Registration {
+    pub fn context(&self, id: u64) -> Option<Context<'_>> {
+        // slots and the borrowed root are reused. an old wake must never
+        // clear the queued bit of a later occupant.
+        if self.signal.key.id != id {
+            return None;
+        }
+        // acquire even a coalesced wake before polling the future.
+        self.signal.queued.swap(false, AcqRel);
+        Some(Context::from_waker(&self.waker))
+    }
+}
+
+struct Signal {
+    key: Key,
     remote: Weak<Remote>,
     queued: AtomicBool,
 }
@@ -63,7 +88,7 @@ impl Wake for Signal {
             if self.remote.as_ptr() != Arc::as_ptr(&owner.ready.remote) {
                 return false;
             }
-            owner.ready.queue().push_back((self.clone(), queued));
+            owner.ready.queue().push_back((self.key, queued));
             true
         });
         if matches!(local, Ok(true)) {
@@ -72,7 +97,7 @@ impl Wake for Signal {
         // publish after sending. only the first wake of a parked issuer
         // needs to interrupt the ring.
         if let Some(remote) = self.remote.upgrade()
-            && remote.sender.send((self.clone(), queued)).is_ok()
+            && remote.sender.send((self.key, queued)).is_ok()
             && remote.state.swap(NOTIFIED, AcqRel) == SLEEPING
         {
             remote.interrupt();
@@ -92,12 +117,15 @@ impl Ready {
         })
     }
 
-    pub fn signal(&self, id: u64) -> Arc<Signal> {
-        Arc::new(Signal {
-            id,
+    pub fn schedule(&self, id: u64, slot: Option<usize>) -> Registration {
+        let key = Key { id, slot };
+        let signal = Arc::new(Signal {
+            key,
             remote: Arc::downgrade(&self.remote),
-            queued: false.into(),
-        })
+            queued: true.into(),
+        });
+        self.queue().push_back((key, Instant::now()));
+        Registration { waker: Waker::from(signal.clone()), signal }
     }
 
     fn queue(&self) -> RefMut<'_, VecDeque<Entry>> {
@@ -123,12 +151,10 @@ impl Ready {
         }
     }
 
-    pub fn pop(&self) -> Option<(Arc<Signal>, Instant, usize)> {
+    pub fn pop(&self) -> Option<(Key, Instant, usize)> {
         let mut queue = self.queue();
-        let (signal, queued) = queue.pop_front()?;
-        // acquire even a coalesced wake before the future is polled.
-        signal.queued.swap(false, AcqRel);
-        Some((signal, queued, queue.len()))
+        let (key, queued) = queue.pop_front()?;
+        Some((key, queued, queue.len()))
     }
 
     pub fn prepare(&self, active: bool, more: bool) -> Option<Turn<'_>> {

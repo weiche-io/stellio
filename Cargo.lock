@@ -212,6 +212,7 @@ dependencies = [
  "libbpf-sys",
  "libc",
  "linux-raw-sys",
+ "slab",
  "socket2",
 ]
 

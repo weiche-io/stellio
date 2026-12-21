@@ -1,15 +1,15 @@
 //! only the signal crosses threads. even a detached future stays local.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fmt;
 use std::pin::Pin;
-use std::rc::Rc;
-use std::sync::Arc;
-use std::task::{Context, Poll, Wake, Waker};
+use std::rc::{Rc, Weak};
+use std::task::{Context, Poll};
 
 use futures_channel::oneshot;
+use slab::Slab;
 
-use super::{current, notify::Signal};
+use super::{current, notify::Registration};
 
 /// the worker dropped a [Task] before it produced a result.
 ///
@@ -26,18 +26,43 @@ impl fmt::Display for JoinError {
 
 impl Error for JoinError {}
 
-pub struct Runnable {
-    future: Pin<Box<dyn Future<Output = ()>>>,
-    cancelled: Rc<Cell<bool>>,
+struct Runnable {
+    future: RefCell<Pin<Box<dyn Future<Output = ()>>>>,
+    cancelled: Cell<bool>,
+    registration: Registration,
 }
 
-impl Runnable {
-    pub fn poll(&mut self, waker: &Waker) -> Poll<()> {
-        // drop aborted futures on the issuer, outside any task table borrow.
-        if self.cancelled.get() {
-            return Poll::Ready(());
+#[derive(Default)]
+pub struct Tasks(RefCell<Slab<Rc<Runnable>>>);
+
+impl Tasks {
+    pub fn poll(&self, slot: usize, id: u64) {
+        // a poll or destructor can spawn and grow the slab. keep just the
+        // runnable alive across user code and leave its slot occupied.
+        // a stale wake can also arrive after the task has left the slab.
+        let Some(task) = self.0.borrow().get(slot).cloned() else { return };
+        let Some(mut cx) = task.registration.context(id) else { return };
+        let mut retire = Retire { tasks: self, slot: Some(slot) };
+        if !task.cancelled.get()
+            && task.future.borrow_mut().as_mut().poll(&mut cx).is_pending()
+        {
+            retire.slot = None;
         }
-        self.future.as_mut().poll(&mut Context::from_waker(waker))
+    }
+}
+
+// release the slot on completion, cancellation or unwinding from poll.
+// the local Rc outlives this guard so no future drops under a slab borrow.
+struct Retire<'a> {
+    tasks: &'a Tasks,
+    slot: Option<usize>,
+}
+
+impl Drop for Retire<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot {
+            self.tasks.0.borrow_mut().remove(slot);
+        }
     }
 }
 
@@ -48,24 +73,23 @@ impl Runnable {
 #[must_use = "await the task or explicitly detach it"]
 pub struct Task<T> {
     receiver: oneshot::Receiver<T>,
-    cancelled: Rc<Cell<bool>>,
-    signal: Option<Arc<Signal>>,
+    runnable: Weak<Runnable>,
 }
 
 impl<T> Task<T> {
     /// request cancellation on the worker. await the task to wait for the
     /// future to be dropped. an already completed task keeps its result.
     pub fn abort(&self) {
-        if let Some(signal) = &self.signal {
-            self.cancelled.set(true);
-            signal.wake_by_ref();
+        if let Some(task) = self.runnable.upgrade() {
+            task.cancelled.set(true);
+            task.registration.waker.wake_by_ref();
         }
     }
 
     /// discard the result and let the worker keep polling the future.
     /// the task still needs the runtime to be driven by [super::Runtime::block_on].
     pub fn detach(mut self) {
-        self.signal = None;
+        self.runnable = Weak::new();
     }
 }
 
@@ -81,7 +105,7 @@ impl<T> Future for Task<T> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let result = Pin::new(&mut self.receiver).poll(cx);
         if result.is_ready() {
-            self.signal = None;
+            self.runnable = Weak::new();
         }
         result.map_err(|_| JoinError)
     }
@@ -95,19 +119,19 @@ impl<T> Future for Task<T> {
 /// panics outside [super::Runtime::block_on].
 pub fn spawn<T: 'static>(future: impl Future<Output = T> + 'static) -> Task<T> {
     let local = current();
-    let id = local.id();
-    let signal = local.ready.signal(id);
-    let cancelled = Rc::new(Cell::new(false));
     let (sender, receiver) = oneshot::channel();
     let future = Box::pin(async move {
         let _ = sender.send(future.await);
     });
-    local
-        .tasks
-        .borrow_mut()
-        .insert(id, Runnable { future, cancelled: cancelled.clone() });
-    signal.wake_by_ref();
-    Task { receiver, cancelled, signal: Some(signal) }
+    let mut tasks = local.tasks.0.borrow_mut();
+    let entry = tasks.vacant_entry();
+    let registration = local.ready.schedule(local.id(), Some(entry.key()));
+    let runnable = entry.insert(Rc::new(Runnable {
+        future: RefCell::new(future),
+        cancelled: Cell::new(false),
+        registration,
+    }));
+    Task { receiver, runnable: Rc::downgrade(runnable) }
 }
 
 /// give other runnable tasks a turn before resuming this one.

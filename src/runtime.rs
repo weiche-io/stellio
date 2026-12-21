@@ -19,12 +19,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::pin::pin;
 use std::rc::{Rc, Weak};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Poll, Waker};
 use std::time::Instant;
 
 use self::notify::{Clock, Ready};
 use self::relay::Completion;
-use self::task::Runnable;
+use self::task::Tasks;
 use super::{Driver, MAX_RELAYS, pool::Pool};
 
 thread_local! {
@@ -49,7 +49,7 @@ struct Local {
     waits: RefCell<readiness::Waits>,
     ready: Ready,
     next: Cell<u64>,
-    tasks: RefCell<HashMap<u64, Runnable>>,
+    tasks: Tasks,
     timers: RefCell<BTreeMap<(Instant, u64), Waker>>,
     relays: RefCell<HashMap<u64, Completion>>,
 }
@@ -199,7 +199,7 @@ impl Runtime {
             waits: RefCell::default(),
             ready,
             next: Cell::default(),
-            tasks: RefCell::default(),
+            tasks: Tasks::default(),
             timers: RefCell::default(),
             relays: RefCell::default(),
         });
@@ -223,8 +223,7 @@ impl Runtime {
         let _enter = Enter;
         self.monitor.reset(&mut self.clock.control.probe);
         let mut root = pin!(root);
-        let root_id = local.id();
-        local.ready.signal(root_id).wake();
+        let root_task = local.ready.schedule(local.id(), None);
 
         loop {
             // a self-waking task cannot monopolize the ring or defer timers.
@@ -234,25 +233,15 @@ impl Runtime {
                 if polls == 8 && notify::urgent(local.next_deadline()) {
                     break;
                 }
-                let Some((signal, queued, pending)) = local.ready.pop() else { break };
+                let Some((key, queued, pending)) = local.ready.pop() else { break };
                 self.monitor.poll(queued, pending);
-                let id = signal.id;
-                let waker = Waker::from(signal);
-                if id == root_id {
-                    if let Poll::Ready(output) =
-                        root.as_mut().poll(&mut Context::from_waker(&waker))
-                    {
-                        self.monitor.publish(&local.handle, Instant::now());
-                        return Ok(output);
-                    }
-                } else {
-                    // release the table borrow before polling, spawning or dropping.
-                    let task = local.tasks.borrow_mut().remove(&id);
-                    if let Some(mut task) = task
-                        && task.poll(&waker).is_pending()
-                    {
-                        local.tasks.borrow_mut().insert(id, task);
-                    }
+                if let Some(slot) = key.slot {
+                    local.tasks.poll(slot, key.id);
+                } else if let Some(mut cx) = root_task.context(key.id)
+                    && let Poll::Ready(output) = root.as_mut().poll(&mut cx)
+                {
+                    self.monitor.publish(&local.handle, Instant::now());
+                    return Ok(output);
                 }
             }
 
