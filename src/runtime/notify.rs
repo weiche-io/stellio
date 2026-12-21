@@ -295,3 +295,85 @@ pub fn urgent(deadline: Option<Instant>) -> bool {
         t.saturating_duration_since(Instant::now()) <= Duration::from_millis(2)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Runtime, current};
+    use super::*;
+    use std::future::poll_fn;
+    use std::io::Read;
+    use std::task::Poll;
+
+    #[test]
+    fn local_and_remote_wakes_coalesce_in_either_order() -> io::Result<()> {
+        let mut polls = 0;
+        Runtime::with_capacity(1)?.block_on(poll_fn(|cx| {
+            let owner = current();
+            let ready = &owner.ready;
+            let waker = cx.waker();
+            let remote = || {
+                std::thread::scope(|scope| {
+                    scope.spawn(|| waker.wake_by_ref());
+                })
+            };
+            polls += 1;
+            match polls {
+                1 => {
+                    waker.wake_by_ref();
+                    remote();
+                    // the local wake bypasses the inbox and suppresses a duplicate.
+                    assert_eq!(ready.local.borrow().len(), 1);
+                    assert_eq!(ready.remote.state.load(Acquire), RUNNING);
+                }
+                2 => {
+                    remote();
+                    waker.wake_by_ref();
+                    // the remote wake already owns the next poll.
+                    assert!(ready.local.borrow().is_empty());
+                    assert_eq!(ready.remote.state.load(Acquire), NOTIFIED);
+                }
+                _ => {
+                    // no duplicate may survive dequeue and consume another turn.
+                    assert!(ready.queue().is_empty());
+                    return Poll::Ready(());
+                }
+            }
+            Poll::Pending
+        }))
+    }
+
+    #[test]
+    fn remote_wakes_on_both_sides_of_parking() -> io::Result<()> {
+        let ready = Ready::new()?;
+        let mut event = std::fs::File::from(ready.remote.event.try_clone()?);
+        let a = ready.schedule(1, None);
+        let b = ready.schedule(2, Some(0));
+        a.context(ready.pop().unwrap().0.id).unwrap();
+        b.context(ready.pop().unwrap().0.id).unwrap();
+
+        // a message already published must veto the park, even with no I/O.
+        let first = a.waker.clone();
+        std::thread::spawn(move || first.wake()).join().unwrap();
+        assert!(ready.prepare(false, false).is_none());
+        a.context(ready.pop().unwrap().0.id).unwrap();
+
+        let turn = ready.prepare(false, false).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                a.waker.wake_by_ref();
+                b.waker.wake_by_ref();
+                a.waker.wake_by_ref();
+            });
+        });
+        drop(turn);
+        // the whole batch needs one interrupt, and returning from the ring
+        // must preserve both distinct notifications in arrival order.
+        let mut count = [0; 8];
+        event.read_exact(&mut count)?;
+        assert_eq!(u64::from_ne_bytes(count), 1);
+        assert_eq!(ready.pop().unwrap().0.id, 1);
+        assert_eq!(ready.pop().unwrap().0.id, 2);
+        assert!(ready.pop().is_none());
+        Ok(())
+    }
+}

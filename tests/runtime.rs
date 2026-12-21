@@ -284,3 +284,88 @@ fn setup_credit_survives_a_cancelled_socket_poll() -> io::Result<()> {
 fn burst_windows_survive_contention_and_cancellation() -> io::Result<()> {
     worker::windows()
 }
+
+#[test]
+fn stale_wakes_cannot_poll_a_reused_task_slot() -> io::Result<()> {
+    Runtime::with_capacity(1)?.block_on(async {
+        let old = spawn(poll_fn(|cx| Poll::Ready(cx.waker().clone()))).await.unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let seen = calls.clone();
+        let next = spawn(poll_fn(move |_| {
+            seen.set(seen.get() + 1);
+            Poll::<()>::Pending
+        }));
+        yield_now().await;
+        old.wake();
+        yield_now().await;
+        // the new occupant has not asked for a second poll.
+        assert_eq!(calls.get(), 1);
+        next.abort();
+        assert_eq!(next.await, Err(stellio::JoinError));
+    })
+}
+
+#[test]
+fn abort_from_another_runtime_on_the_same_thread() -> io::Result<()> {
+    let mut owner = Runtime::with_capacity(1)?;
+    let mut other = Runtime::with_capacity(1)?;
+    let mut job = None;
+    owner.block_on(async {
+        job = Some(spawn(pending::<()>()));
+        yield_now().await;
+    })?;
+    let mut job = job.unwrap();
+    other.block_on(async { job.abort() })?;
+    owner.block_on(async {
+        // the abort belongs to the inactive owner and precedes its next root.
+        assert_eq!(futures::poll!(&mut job), Poll::Ready(Err(stellio::JoinError)));
+    })
+}
+
+#[test]
+fn panicking_tasks_retire_before_the_worker_is_reentered() -> io::Result<()> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut worker = Runtime::with_capacity(1)?;
+    let mut job = None;
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        worker.block_on(async {
+            job = Some(spawn(async { panic!("task panic") }));
+            yield_now().await;
+        })
+    }));
+    // the panic propagates out of block_on and must release the sender.
+    assert!(result.is_err());
+    let mut job = job.unwrap();
+    worker.block_on(async {
+        assert_eq!(futures::poll!(&mut job), Poll::Ready(Err(stellio::JoinError)));
+        // a fresh task must still be able to spawn and join on this worker.
+        assert_eq!(spawn(async { 42 }).await, Ok(42));
+    })
+}
+
+#[test]
+fn cancellation_drops_the_future_outside_the_task_table() -> io::Result<()> {
+    struct OnDrop(Rc<Cell<bool>>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            let done = self.0.clone();
+            spawn(async move { done.set(true) }).detach();
+        }
+    }
+
+    Runtime::with_capacity(1)?.block_on(async {
+        let done = Rc::new(Cell::new(false));
+        let guard = OnDrop(done.clone());
+        let task = spawn(async move {
+            pending::<()>().await;
+            drop(guard);
+        });
+        yield_now().await;
+        task.abort();
+        let _ = task.await;
+        yield_now().await;
+        // a destructor must be free to allocate another slot during retirement.
+        assert!(done.get());
+    })
+}
