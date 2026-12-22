@@ -193,26 +193,45 @@ fn a_foreign_permit_cannot_spend_another_workers_slot() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn startup_reports_the_selected_driver_and_any_fallback() -> io::Result<()> {
+    use stellio::Driver::{BpfSplice, Multishot, Splice};
+
+    let check = |worker: Runtime, preferred| {
+        let handle = worker.handle();
+        let pressure = handle.pressure();
+        // admission and pressure must describe the ring that actually opened.
+        assert_eq!(pressure.fallback, handle.setup_error().is_some());
+        if pressure.fallback {
+            // the portable driver has no further fallback.
+            assert_ne!(preferred, Splice);
+            assert_eq!(pressure.driver, Splice);
+        } else {
+            assert_eq!(pressure.driver, preferred);
+        }
+    };
+    check(Runtime::with_capacity(1)?, Multishot);
+    check(Runtime::for_worker(1, 0, 1)?, Multishot);
+    // cover the second multishot worker and the start of the next cycle.
+    for (index, preferred) in
+        [Multishot, BpfSplice, Multishot, Splice, Multishot, BpfSplice]
+            .into_iter()
+            .enumerate()
+    {
+        check(Runtime::for_worker(1, index, 6)?, preferred);
+    }
+    Ok(())
+}
+
 pub fn exercise() -> io::Result<()> {
     for index in [0, 1, 3] {
         let mut worker = Runtime::for_worker(2, index, 4)?;
         let handle = worker.handle();
-        worker.block_on(async {
-            let pressure = handle.pressure();
-            eprintln!(
-                "worker {index} {:?} setup {:?}",
-                pressure.driver,
-                handle.setup_error()
-            );
-            // unavailable BPF drivers must report a working splice fallback.
-            let expected = match (index, pressure.fallback) {
-                (0, false) => stellio::Driver::Multishot,
-                (1, false) => stellio::Driver::BpfSplice,
-                _ => stellio::Driver::Splice,
-            };
-            assert_eq!(pressure.driver, expected);
-            assert_eq!(pressure.fallback, handle.setup_error().is_some());
-        })?;
+        eprintln!(
+            "worker {index} {:?} setup {:?}",
+            handle.pressure().driver,
+            handle.setup_error()
+        );
         transfer(&mut worker)?;
     }
     Ok(())

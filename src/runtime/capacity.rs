@@ -196,6 +196,10 @@ impl Handle {
         Ok(RelayPermit { owner: self, guard: None })
     }
 
+    pub(super) fn driver(&self) -> Driver {
+        self.0.driver
+    }
+
     /// initial setup failure when the runtime had to fall back to [Driver::Splice].
     pub fn setup_error(&self) -> Option<&std::io::Error> {
         self.0.setup_error.as_ref()

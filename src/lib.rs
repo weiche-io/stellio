@@ -64,6 +64,7 @@
 compile_error!("stellio requires linux io_uring");
 
 mod bpf;
+mod driver;
 pub mod host;
 mod multishot;
 pub mod net;
@@ -76,8 +77,8 @@ mod user;
 use self::splice::Batch;
 use std::io;
 
+pub use self::driver::Driver;
 pub use self::multishot::BufferStats;
-pub use self::pool::Driver;
 pub use self::runtime::{
     Admission, Handle, JoinError, Pressure, RelayPermit, Runtime, RuntimeState, Task,
     relay, spawn, time, yield_now,

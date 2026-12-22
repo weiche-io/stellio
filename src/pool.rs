@@ -4,37 +4,11 @@ use std::io;
 use std::net::{Shutdown, TcpStream};
 
 use super::runtime::datagram::Streams;
-use super::{
-    Control, MAX_RELAYS, RelayProgress, RelayStats, Scheduler, bpf::Bpf,
-    multishot::Multishot, splice::Batch, user::User,
-};
-
-/// the TCP relay driver selected at worker startup. inspect [super::Pressure::driver]
-/// to see which one is running after any fallback.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Driver {
-    /// user-space `io_uring` splice loop.
-    Splice,
-    /// BPF-driven `io_uring` splice loop.
-    BpfSplice,
-    /// use BPF to drive receives and sends with a pool of provided buffer rings.
-    ///
-    /// each direction starts with a private 4 KiB receive. after forwarding a
-    /// full read it can borrow a ring until the relay retires. the worker has
-    /// two rings per eight relay slots (rounded up), each with eight 16 KiB
-    /// buffers and a 4 KiB descriptor page. when all rings are busy, other
-    /// directions keep using their private buffers.
-    Multishot,
-}
+use super::{Control, RelayProgress, RelayStats, driver::Backend, splice::Batch};
 
 // the pool owns admission order. each driver receives only this turn's
 // FIFO prefix and must start both directions before servicing completions.
 pub type Starts<'a> = vec_deque::Drain<'a, u32>;
-
-enum Backend {
-    Splice(Box<dyn Scheduler>, u32),
-    Multishot(Multishot),
-}
 
 struct Pending {
     key: u64,
@@ -51,29 +25,18 @@ pub struct Pool {
     free: Vec<usize>,
     starts: VecDeque<u32>,
     enters: u64,
-    pub driver: Driver,
 }
 
 impl Pool {
-    pub fn new(driver: Driver, capacity: usize) -> io::Result<Self> {
-        // the shared tag and group tables have exactly MAX_RELAYS slots.
-        if !(1..=MAX_RELAYS).contains(&capacity) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let backend = match driver {
-            Driver::Splice => Backend::Splice(Box::new(User::new()?), 4096),
-            Driver::BpfSplice => Backend::Splice(Box::new(Bpf::new()?), 65536),
-            Driver::Multishot => Backend::Multishot(Multishot::new(capacity)?),
-        };
-        Ok(Self {
+    pub fn new(capacity: usize, backend: Backend) -> Self {
+        Self {
             backend: Some(backend),
             streams: Streams::default(),
             slots: (0..capacity).map(|_| None).collect(),
             free: (0..capacity).rev().collect(),
             starts: VecDeque::new(),
             enters: 0,
-            driver,
-        })
+        }
     }
 
     pub fn udp(&mut self) -> io::Result<(std::os::fd::BorrowedFd<'_>, &mut Streams)> {

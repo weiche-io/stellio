@@ -27,7 +27,7 @@ use std::time::Instant;
 use self::notify::{Clock, Ready};
 use self::relay::Completion;
 use self::task::Tasks;
-use super::{Control, Driver, MAX_RELAYS, UDP_TAG, pool::Pool};
+use super::{Control, MAX_RELAYS, UDP_TAG, driver, pool::Pool};
 
 thread_local! {
     static CURRENT: RefCell<Weak<Local>> = const { RefCell::new(Weak::new()) };
@@ -143,7 +143,7 @@ impl Drop for Runtime {
 
 impl Runtime {
     /// create a runtime with the default relay capacity ([MAX_RELAYS]).
-    /// prefers [Driver::Multishot] and falls back to [Driver::Splice] if
+    /// prefers [super::Driver::Multishot] and falls back to [super::Driver::Splice] if
     /// BPF `io_uring` ops are unavailable.
     pub fn new() -> io::Result<Self> {
         Self::with_capacity(MAX_RELAYS)
@@ -152,7 +152,7 @@ impl Runtime {
     /// create a runtime with a custom maximum number of concurrent relays.
     /// `capacity` must be between one and [MAX_RELAYS], inclusive.
     pub fn with_capacity(capacity: usize) -> io::Result<Self> {
-        Self::build(capacity, None)
+        Self::for_worker(capacity, 0, 1)
     }
 
     /// create a runtime as worker `index` in a pool of `workers`, spreading
@@ -166,7 +166,27 @@ impl Runtime {
         if index >= workers {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        Self::build(capacity, (workers > 1).then_some(index))
+        let selected = driver::open(capacity, index)?;
+        let handle = Handle::new(capacity, selected.driver, selected.setup_error);
+        let pool = Pool::new(capacity, selected.backend);
+        let ready = Ready::new()?;
+        let clock = Clock::new(&ready)?;
+        let local = Rc::new(Local {
+            pool: RefCell::new(pool),
+            handle: handle.clone(),
+            waits: RefCell::default(),
+            ready,
+            next: Cell::default(),
+            tasks: Tasks::default(),
+            timers: RefCell::default(),
+            relays: RefCell::default(),
+        });
+        let worker = Worker {
+            local,
+            clock,
+            monitor: pressure::Monitor::default(),
+        };
+        Ok(Self { handle, worker: Some(worker) })
     }
 
     /// return a shareable handle to this runtime for cross-thread slot
@@ -189,38 +209,6 @@ impl Runtime {
     /// ```
     pub fn handle(&self) -> Handle {
         self.handle.clone()
-    }
-
-    fn build(capacity: usize, index: Option<usize>) -> io::Result<Self> {
-        let fallback = Driver::Splice;
-        let driver = match index.map(|i| i % 4) {
-            None | Some(0 | 2) => Driver::Multishot,
-            Some(1) => Driver::BpfSplice,
-            _ => fallback,
-        };
-        let (pool, setup_error) = match Pool::new(driver, capacity) {
-            Err(e) if driver != fallback => (Pool::new(fallback, capacity)?, Some(e)),
-            other => (other?, None),
-        };
-        let handle = Handle::new(capacity, pool.driver, setup_error);
-        let ready = Ready::new()?;
-        let clock = Clock::new(&ready)?;
-        let local = Rc::new(Local {
-            pool: RefCell::new(pool),
-            handle: handle.clone(),
-            waits: RefCell::default(),
-            ready,
-            next: Cell::default(),
-            tasks: Tasks::default(),
-            timers: RefCell::default(),
-            relays: RefCell::default(),
-        });
-        let worker = Worker {
-            local,
-            clock,
-            monitor: pressure::Monitor::default(),
-        };
-        Ok(Self { handle, worker: Some(worker) })
     }
 
     /// stop accepting work and release the worker without polling user tasks.

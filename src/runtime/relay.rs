@@ -123,7 +123,7 @@ impl RelayPermit {
         let mut ring = local.pool.borrow_mut();
         let slot = ring.admit(id, client, upstream)?;
         let admission = Admission {
-            driver: ring.driver,
+            driver: local.handle.driver(),
             concurrency: local.handle.capacity() - ring.available(),
         };
         local.handle.start();

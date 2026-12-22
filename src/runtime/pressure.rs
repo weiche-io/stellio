@@ -122,7 +122,7 @@ impl Monitor {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Driver, RuntimeState};
+    use super::super::{super::Driver, RuntimeState};
     use super::*;
 
     #[test]
