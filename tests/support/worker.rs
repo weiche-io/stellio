@@ -41,6 +41,62 @@ impl Pair {
     }
 }
 
+#[test]
+fn cancelling_the_awakened_head_passes_its_slot_to_the_next_relay() -> io::Result<()> {
+    let mut worker = Runtime::for_worker(1, 3, 4)?;
+    let handle = worker.handle();
+    let held = handle.try_reserve().unwrap();
+    let first = Pair::new()?;
+    let second = Pair::filled(7)?;
+    worker.block_on(async {
+        let mut head = Box::pin(relay(first.down, first.up));
+        // queue the second relay behind a waiter we can cancel before repolling.
+        assert!(futures::poll!(&mut head).is_pending());
+        let next = spawn(relay(second.down, second.up));
+        yield_now().await;
+        std::thread::spawn(move || drop(held)).join().unwrap();
+        // neither a new reservation nor the second relay may take the head's slot.
+        assert!(handle.try_reserve().is_none());
+        yield_now().await;
+        let load = handle.pressure();
+        assert_eq!((load.reserved, load.running), (1, 0));
+
+        drop(head);
+        // cancellation must wake the next relay without another release.
+        assert!(handle.try_reserve().is_none());
+        let stats = timeout(Duration::from_secs(2), next).await?.unwrap()?;
+        assert_eq!((stats.upload, stats.download), (4096, 8192));
+        assert_eq!(handle.pressure().available(), 1);
+        Ok(())
+    })?
+}
+
+#[test]
+fn shutdown_returns_assigned_slots_but_keeps_external_reservations() -> io::Result<()> {
+    let mut worker = Runtime::for_worker(2, 3, 4)?;
+    let handle = worker.handle();
+    let remote = handle.try_reserve().unwrap();
+    let held = handle.try_reserve().unwrap();
+    let pair = Pair::new()?;
+    worker.block_on(async {
+        spawn(relay(pair.down, pair.up)).detach();
+        yield_now().await;
+        // stop the issuer after assignment but before the next poll.
+        drop(held);
+        assert_eq!(handle.pressure().reserved, 2);
+    })?;
+    drop(worker);
+    // only the externally owned slot survives cancellation of the worker's tasks.
+    let load = handle.pressure();
+    assert_eq!((load.limit, load.reserved, load.available()), (0, 1, 0));
+    assert!(handle.try_reserve().is_none());
+    std::thread::spawn(move || drop(remote)).join().unwrap();
+    // reclaiming the final slot cannot reopen the worker.
+    assert_eq!(handle.pressure().reserved, 0);
+    assert!(handle.try_reserve().is_none());
+    Ok(())
+}
+
 pub fn exercise() -> io::Result<()> {
     for index in [0, 1, 3] {
         let mut worker = Runtime::for_worker(2, index, 4)?;
