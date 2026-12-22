@@ -46,20 +46,34 @@ pub struct Waits {
 
 // only used at worker teardown. a borrowed future may outlive the issuer,
 // but must not keep its ring, task graph, descriptors or permits alive.
-type Returned = Rc<RefCell<HashMap<u64, Request>>>;
+type Returned = Rc<RefCell<HashMap<u64, BufResult<usize, Request>>>>;
+
+/// translate a terminal CQE without conflating EOF and a failed transfer.
+fn status(n: i32) -> io::Result<usize> {
+    if n < 0 { Err(io::Error::from_raw_os_error(-n)) } else { Ok(n as usize) }
+}
 
 impl Drop for Waits {
     fn drop(&mut self) {
         let mut returned = self.returned.borrow_mut();
         for (tag, entry) in self.live.iter_mut() {
+            // a reserved prefix belongs to a relay session that expired
+            // with the worker. never report success without its permit.
             if !entry.abandoned
+                && entry.permit.is_none()
                 && matches!(
                     entry.request,
                     Request::Recv(..) | Request::Send(_) | Request::Gather(_)
                 )
             {
-                returned
-                    .insert(tag, std::mem::replace(&mut entry.request, Request::Poll(0)));
+                // a successful CQE may already have consumed bytes before
+                // the owner was polled. only shutdown cancellation loses progress.
+                let result = match entry.result {
+                    Some(n) if n != -libc::ECANCELED => status(n),
+                    _ => Err(io::ErrorKind::BrokenPipe.into()),
+                };
+                let request = std::mem::replace(&mut entry.request, Request::Poll(0));
+                returned.insert(tag, BufResult(result, request));
             }
         }
     }
@@ -295,8 +309,13 @@ impl Registration {
     fn complete(&mut self, cx: &mut Context<'_>) -> Poll<Completion> {
         // a foreign issuer cannot reclaim a buffer still referenced by the ring.
         if let Err(error) = check_owner(&self.owner) {
-            let request = self.returned.borrow_mut().remove(&self.tag);
-            return Poll::Ready(BufResult(Err(error), (request, None)));
+            if let Some(completion) = self.returned.borrow_mut().remove(&self.tag) {
+                self.tag = 0;
+                return Poll::Ready(
+                    completion.map_buffer(|request| (Some(request), None)),
+                );
+            }
+            return Poll::Ready(BufResult(Err(error), (None, None)));
         }
         let local = self.owner.upgrade().expect("active worker");
         let mut waits = local.waits.borrow_mut();
@@ -309,9 +328,7 @@ impl Registration {
         self.tag = 0;
         // a payload guard can register more work when dropped.
         drop(waits);
-        let result =
-            if n < 0 { Err(io::Error::from_raw_os_error(-n)) } else { Ok(n as usize) };
-        Poll::Ready(BufResult(result, (Some(entry.request), entry.permit)))
+        Poll::Ready(BufResult(status(n), (Some(entry.request), entry.permit)))
     }
 }
 

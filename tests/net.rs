@@ -280,3 +280,36 @@ fn split_directions_return_buffers_on_errors_and_shutdown() -> std::io::Result<(
     assert_eq!((buf.as_ptr(), buf.as_ref()), (address, &b"prefix"[..]));
     Ok(())
 }
+
+#[test]
+fn shutdown_preserves_an_uncollected_receive_completion() -> std::io::Result<()> {
+    use bytes::BytesMut;
+    use std::{future::poll_fn, io::Write, pin::Pin, task::Poll, time::Duration};
+    use stellio::{Runtime, net::TcpStream, time::timeout};
+
+    let listener = std::net::TcpListener::bind("[::1]:0")?;
+    let mut peer = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let stream = TcpStream::from_std(listener.accept()?.0)?;
+    peer.write_all(b"x")?;
+    let mut rx = stream.recv(BytesMut::with_capacity(8));
+    let mut home = Runtime::with_capacity(1)?;
+    let mut armed = false;
+    home.block_on(timeout(
+        Duration::from_secs(1),
+        poll_fn(|cx| {
+            if armed {
+                // stop after the completion wake, before polling the receive again.
+                return Poll::Ready(());
+            }
+            armed = true;
+            // the first poll only registers the operation.
+            assert!(Pin::new(&mut rx).poll(cx).is_pending());
+            Poll::Pending
+        }),
+    ))??;
+    home.shutdown()?;
+    let (n, bytes) = Runtime::with_capacity(1)?.block_on(rx)?.unwrap();
+    // the peer's byte was already consumed and cannot be read a second time.
+    assert_eq!((n, bytes.as_ref()), (1, &b"x"[..]));
+    Ok(())
+}
