@@ -27,7 +27,7 @@ use std::time::Instant;
 use self::notify::{Clock, Ready};
 use self::relay::Completion;
 use self::task::Tasks;
-use super::{Driver, MAX_RELAYS, UDP_TAG, pool::Pool};
+use super::{Control, Driver, MAX_RELAYS, UDP_TAG, pool::Pool};
 
 thread_local! {
     static CURRENT: RefCell<Weak<Local>> = const { RefCell::new(Weak::new()) };
@@ -272,6 +272,24 @@ impl Runtime {
     }
 }
 
+impl Control {
+    /// start a fresh event batch and build the shared submission stack.
+    /// shutdown only submits UDP cancellations and leaves socket waits alone.
+    fn prepare(
+        &mut self,
+        streams: &mut datagram::Streams,
+        waits: Option<&mut readiness::Waits>,
+    ) -> (bool, bool) {
+        self.received = 0;
+        self.count = 0;
+        let (udp, backlog) = streams.prepare(self);
+        let more = waits.is_some_and(|waits| waits.prepare(self));
+        // both drivers pop from the end. reverse once after all producers append.
+        self.polls[..self.count as usize].reverse();
+        (udp, more || backlog)
+    }
+}
+
 impl Worker {
     fn drive<F: Future>(&mut self, mut root: Pin<&mut F>) -> io::Result<F::Output> {
         let local = &self.local;
@@ -299,13 +317,15 @@ impl Worker {
             }
 
             let next = self.monitor.update(&local.handle, local.next_deadline());
-            let (udp, backlog) =
-                local.pool.borrow_mut().streams.prepare(&mut self.clock.control);
-            let more =
-                local.waits.borrow_mut().prepare(&mut self.clock.control) || backlog;
-            let active = udp
-                || local.pool.borrow().available() < local.handle.capacity()
-                || local.waits.borrow().active();
+            let (active, more) = {
+                let mut pool = local.pool.borrow_mut();
+                let mut waits = local.waits.borrow_mut();
+                let (udp, more) =
+                    self.clock.control.prepare(&mut pool.streams, Some(&mut waits));
+                let active =
+                    udp || pool.available() < local.handle.capacity() || waits.active();
+                (active, more)
+            };
             let Some(turn) = local.ready.prepare(active, more) else {
                 continue;
             };

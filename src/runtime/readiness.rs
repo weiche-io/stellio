@@ -30,7 +30,6 @@ impl Waits {
         !self.live.is_empty()
     }
 
-    /// fill the command stack in reverse so the driver submits in FIFO order.
     pub fn prepare(&mut self, control: &mut Control) -> bool {
         let mut n = control.count as usize;
         while n < control.polls.len() {
@@ -42,7 +41,6 @@ impl Waits {
             entry.submitted = true;
             n += 1;
         }
-        control.polls[..n].reverse();
         control.count = n as u32;
         !self.pending.is_empty()
     }

@@ -157,3 +157,72 @@ fn stale_cancellation_cannot_shut_down_a_reused_slot() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn ready_sockets_share_one_delivery_and_leave_no_stale_events() -> io::Result<()> {
+    for index in [0, 1, 3] {
+        let mut runtime = Runtime::for_worker(1, index, 4)?;
+        let socket = Rc::new(std::net::UdpSocket::bind("[::1]:0")?);
+        for count in [16, 1] {
+            runtime.block_on(async {
+                // all polls can complete on submission. a full batch must wake
+                // every waiter, and a lone poll must not wait for the next one.
+                let waits =
+                    (0..count).map(|_| readiness::wait(socket.clone(), libc::POLLOUT));
+                futures::future::try_join_all(waits).await
+            })??;
+            let control = &runtime.worker.as_ref().unwrap().clock.control;
+            // a fresh turn must not replay events from the previous block_on.
+            assert_eq!(control.events().len(), count);
+            assert!(
+                control
+                    .events()
+                    .iter()
+                    .all(|e| e.result & i32::from(libc::POLLOUT) != 0)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn socket_cancellation_and_datagrams_share_the_batch() -> io::Result<()> {
+    for index in [0, 1, 3] {
+        let mut runtime = Runtime::for_worker(1, index, 4)?;
+        let handle = runtime.handle();
+        runtime.block_on(time::timeout(Duration::from_secs(2), async {
+            let socket = Rc::new(std::net::UdpSocket::bind("[::1]:0")?);
+            let mut listener =
+                super::super::net::UdpSocket::bind("[::1]:0".parse().unwrap())?
+                    .into_multishot(8, 64)?;
+            let permit = handle.try_reserve().unwrap();
+            let mut idle = Box::pin(
+                readiness::wait(socket.clone(), libc::POLLIN).holding(Some(permit)),
+            );
+            // the receive forces the idle poll onto the ring before we cancel.
+            assert!(futures::poll!(&mut idle).is_pending());
+            socket.send_to(b"start", listener.local_addr()?)?;
+            assert_eq!(listener.recv().await?.payload(), b"start");
+            drop(idle);
+            assert!(handle.try_reserve().is_none());
+
+            // combine a cancellation, its original poll and a UDP receive with
+            // more ordinary waits than fit in one command or completion batch.
+            socket.send_to(b"next", listener.local_addr()?)?;
+            let waits = (0..35).map(|_| readiness::wait(socket.clone(), libc::POLLOUT));
+            let (packet, _, credit) = futures::try_join!(
+                listener.recv(),
+                futures::future::try_join_all(waits),
+                handle.clone().reserve(),
+            )?;
+            // only the original terminal poll can return the setup credit.
+            assert_eq!(packet.payload(), b"next");
+            drop(credit);
+            assert_eq!(handle.pressure().reserved, 0);
+            Ok::<_, io::Error>(())
+        }))???;
+        // shutdown must accept cancel acknowledgements alongside UDP events.
+        runtime.shutdown()?;
+    }
+    Ok(())
+}

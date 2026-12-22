@@ -43,8 +43,6 @@ pub struct Streams {
 
 impl Streams {
     pub fn prepare(&mut self, control: &mut Control) -> (bool, bool) {
-        control.received = 0;
-        control.count = 0;
         // leave half the command batch for polls and poll cancellations.
         while control.count < (control.polls.len() / 2) as u32 {
             let Some(tag) = self.pending.pop_front() else { break };
@@ -159,7 +157,7 @@ impl Worker {
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let (_, more) = pool.streams.prepare(&mut self.clock.control);
+            let (_, more) = self.clock.control.prepare(&mut pool.streams, None);
             self.clock.arm(Some(deadline), more)?;
             let control = &mut self.clock.control;
             pool.turn(control)?;

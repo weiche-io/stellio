@@ -284,3 +284,45 @@ impl User {
         Ok(enters)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[test]
+    fn return_polls_before_the_following_interrupt() -> io::Result<()> {
+        let mut user = User::new()?;
+        let socket = std::net::UdpSocket::bind("[::1]:0")?;
+        // preload a deterministic CQ prefix. a writable socket completes
+        // immediately, including the stand-in for the timer poll.
+        for tag in [POLL_CANCEL + 1, POLL_CANCEL + 2, CONTROL_TAG + 1] {
+            let poll = PollAdd::new(Fd(socket.as_raw_fd()), libc::POLLOUT as u32);
+            User::queue(&mut user.ring, poll.build(), tag)?;
+        }
+        user.ring.submit_and_wait(3)?;
+        let mut control = Control {
+            armed: 3,
+            budget: 24,
+            limit: 8,
+            mode: 1,
+            ..Control::default()
+        };
+        user.turn(&mut control)?;
+        // the interrupt belongs to the next turn even though the CQ
+        // iterator had to read it. readiness bits never count as payload.
+        assert_eq!(control.events().len(), 2);
+        assert_eq!(control.events[0].tag, POLL_CANCEL + 1);
+        assert_eq!(control.events[1].tag, POLL_CANCEL + 2);
+        assert_eq!((control.armed, control.probe.left), (3, 1));
+        assert_eq!((control.probe.taken, control.probe.data), (2, 0));
+
+        control.received = 0;
+        control.probe.roll();
+        user.turn(&mut control)?;
+        // no additional submission or wake is needed to disarm the timer.
+        assert_eq!((control.armed, control.probe.left), (1, 0));
+        assert_eq!((control.probe.taken, control.probe.data), (1, 0));
+        Ok(())
+    }
+}

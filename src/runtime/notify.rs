@@ -389,6 +389,19 @@ mod tests {
     }
 
     #[test]
+    fn deadline_limits_are_reset_on_the_next_turn() -> io::Result<()> {
+        let ready = Ready::new()?;
+        let mut clock = Clock::new(&ready)?;
+        // an urgent deadline shortens both budgets, without permanently
+        // reducing delivery capacity after the timer is disarmed.
+        clock.arm(Some(Instant::now()), true)?;
+        assert_eq!((clock.control.budget, clock.control.limit), (24, 8));
+        clock.arm(None, true)?;
+        assert_eq!((clock.control.budget, clock.control.limit), (128, 16));
+        Ok(())
+    }
+
+    #[test]
     fn local_turns_leave_eventfd_for_remote_wakers() -> io::Result<()> {
         let ready = Ready::new()?;
         let mut clock = Clock::new(&ready)?;
