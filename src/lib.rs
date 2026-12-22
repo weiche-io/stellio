@@ -82,7 +82,8 @@ pub use self::driver::Driver;
 pub use self::multishot::BufferStats;
 pub use self::runtime::{
     Admission, Builder, Capacity, Handle, JoinError, Pressure, Relay, RelayPermit,
-    Runtime, RuntimeState, Task, Telemetry, relay, spawn, time, yield_now,
+    Runtime, RuntimeState, Task, TaskGroup, TaskSpawner, Telemetry, relay, spawn, time,
+    yield_now,
 };
 
 /// return `true` when `error` represents an expected TCP peer close during I/O

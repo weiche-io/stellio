@@ -17,7 +17,7 @@ mod tests;
 pub mod time;
 
 pub use self::relay::{Admission, Relay, relay};
-pub use self::task::{JoinError, Task, spawn, yield_now};
+pub use self::task::{JoinError, Task, TaskGroup, TaskSpawner, spawn, yield_now};
 
 use self::slots::Slots;
 use std::cell::{Cell, RefCell};

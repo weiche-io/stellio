@@ -1,4 +1,7 @@
 //! only the signal crosses threads. even a detached future stays local.
+mod group;
+pub use group::{TaskGroup, TaskSpawner};
+
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fmt;
@@ -9,7 +12,7 @@ use std::task::{Context, Poll};
 use futures_channel::oneshot;
 use slab::Slab;
 
-use super::{current, notify::Registration};
+use super::{Local, current, notify::Registration};
 
 /// the worker dropped a [Task] before it produced a result.
 ///
@@ -80,10 +83,7 @@ impl<T> Task<T> {
     /// request cancellation on the worker. await the task to wait for the
     /// future to be dropped. an already completed task keeps its result.
     pub fn abort(&self) {
-        if let Some(task) = self.runnable.upgrade() {
-            task.cancelled.set(true);
-            task.registration.waker.wake_by_ref();
-        }
+        abort(&self.runnable);
     }
 
     /// discard the result and let the worker keep polling the future.
@@ -123,6 +123,18 @@ pub fn spawn<T: 'static>(future: impl Future<Output = T> + 'static) -> Task<T> {
     let future = Box::pin(async move {
         let _ = sender.send(future.await);
     });
+    Task { receiver, runnable: schedule(&local, future) }
+}
+
+fn abort(runnable: &Weak<Runnable>) {
+    if let Some(task) = runnable.upgrade() {
+        task.cancelled.set(true);
+        task.registration.waker.wake_by_ref();
+    }
+}
+
+// group children report retirement directly and need no result channel.
+fn schedule(local: &Local, future: Pin<Box<dyn Future<Output = ()>>>) -> Weak<Runnable> {
     let mut tasks = local.tasks.0.borrow_mut();
     let entry = tasks.vacant_entry();
     let registration = local.ready.schedule(local.id(), Some(entry.key()));
@@ -131,7 +143,7 @@ pub fn spawn<T: 'static>(future: impl Future<Output = T> + 'static) -> Task<T> {
         cancelled: Cell::new(false),
         registration,
     }));
-    Task { receiver, runnable: Rc::downgrade(runnable) }
+    Rc::downgrade(runnable)
 }
 
 /// give other runnable tasks a turn before resuming this one.
