@@ -40,40 +40,40 @@ impl Timers {
 struct Sleep {
     owner: Weak<Local>,
     key: (Instant, u64),
-    slot: Option<usize>,
+    slot: usize,
 }
 
 impl Sleep {
-    fn register(&mut self, waker: &Waker) {
-        let owner = self.owner.upgrade().expect("timer outlived its worker");
-        if let Some(slot) = self.slot {
-            // a timeout can be polled for every I/O event on the inner future.
-            // only a new waiter needs to replace the registered waker.
-            if owner.timers.borrow().wakers[slot].as_ref().unwrap().will_wake(waker) {
-                return;
-            }
-            // custom waker callbacks may themselves manipulate timers.
-            let new = waker.clone();
-            let old = owner.timers.borrow_mut().wakers[slot].replace(new);
-            drop(old);
-        } else {
-            let waker = waker.clone();
-            let mut timers = owner.timers.borrow_mut();
-            let slot = timers.wakers.insert(Some(waker));
-            timers.deadlines.insert(self.key, slot);
-            self.slot = Some(slot);
+    fn new(owner: &Rc<Local>, deadline: Instant, waker: &Waker) -> Self {
+        let key = (deadline, owner.id());
+        let waker = waker.clone();
+        let mut timers = owner.timers.borrow_mut();
+        let slot = timers.wakers.insert(Some(waker));
+        timers.deadlines.insert(key, slot);
+        Self { owner: Rc::downgrade(owner), key, slot }
+    }
+
+    fn update(&self, owner: &Local, waker: &Waker) {
+        // most polls come from the same task driving an inner I/O future.
+        if owner.timers.borrow().wakers[self.slot]
+            .as_ref()
+            .unwrap()
+            .will_wake(waker)
+        {
+            return;
         }
+        // custom waker callbacks may themselves manipulate timers.
+        let new = waker.clone();
+        let old = owner.timers.borrow_mut().wakers[self.slot].replace(new);
+        drop(old);
     }
 }
 
 impl Drop for Sleep {
     fn drop(&mut self) {
-        // a deadline reached on the first poll never allocated a slot.
-        if let Some(slot) = self.slot
-            && let Some(owner) = self.owner.upgrade()
-        {
+        if let Some(owner) = self.owner.upgrade() {
             let mut timers = owner.timers.borrow_mut();
-            let waker = timers.wakers.remove(slot);
+            let waker = timers.wakers.remove(self.slot);
             if waker.is_some() {
                 timers.deadlines.remove(&self.key);
             }
@@ -84,20 +84,22 @@ impl Drop for Sleep {
 }
 
 /// wait until a monotonic deadline. dropping the future removes its entry.
+/// polling on another runtime on this thread moves the timer without restarting it.
 pub async fn sleep_until(deadline: Instant) {
-    let mut sleep = {
-        let local = current();
-        Sleep {
-            owner: Rc::downgrade(&local),
-            key: (deadline, local.id()),
-            slot: None,
-        }
-    };
+    let mut registration: Option<Sleep> = None;
     poll_fn(move |cx| {
-        if Instant::now() >= sleep.key.0 {
+        if Instant::now() >= deadline {
             return Poll::Ready(());
         }
-        sleep.register(cx.waker());
+        let owner = current();
+        match &registration {
+            Some(sleep) if sleep.owner.as_ptr() == Rc::as_ptr(&owner) => {
+                sleep.update(&owner, cx.waker());
+            }
+            // a stopped or dormant worker cannot drive this deadline. allocate
+            // a fresh ordering key in the destination and retire the old slot.
+            _ => registration = Some(Sleep::new(&owner, deadline, cx.waker())),
+        }
         Poll::Pending
     })
     .await
@@ -163,6 +165,58 @@ mod tests {
         fn wake(self: Arc<Self>) {
             self.0.fetch_add(1, Relaxed);
         }
+    }
+
+    #[test]
+    fn pending_timer_follows_the_polling_worker() -> io::Result<()> {
+        let mut a = Runtime::with_capacity(1)?;
+        let mut b = Runtime::with_capacity(1)?;
+        let due = Instant::now() + Duration::from_secs(60);
+        let mut timer = Box::pin(sleep_until(due));
+        let mut register = |worker: &mut Runtime| {
+            worker.block_on(poll_fn(|cx| {
+                // a migration must keep the original deadline and only one slot.
+                assert!(timer.as_mut().poll(cx).is_pending());
+                let owner = current();
+                assert_eq!(owner.next_deadline(), Some(due));
+                assert_eq!(owner.timers.borrow().wakers.len(), 1);
+                Poll::Ready(Rc::downgrade(&owner))
+            }))
+        };
+        let first = register(&mut a)?;
+        let second = register(&mut b)?;
+        // the dormant worker must have neither a wake nor a deadline left.
+        let empty = |owner: &Weak<Local>| {
+            let owner = owner.upgrade().unwrap();
+            let timers = owner.timers.borrow();
+            assert!(timers.deadlines.is_empty() && timers.wakers.is_empty());
+        };
+        empty(&first);
+        drop(b);
+        // a timer must not keep a dead worker alive or require it for migration.
+        assert!(second.upgrade().is_none());
+        register(&mut a)?;
+        drop(timer);
+        empty(&first);
+        Ok(())
+    }
+
+    #[test]
+    fn timeout_moves_even_when_the_old_worker_is_gone() -> io::Result<()> {
+        let mut a = Runtime::with_capacity(1)?;
+        let mut b = Runtime::with_capacity(1)?;
+        let mut wait =
+            pin!(timeout(Duration::from_millis(20), std::future::pending::<()>()));
+        a.block_on(poll_fn(|cx| {
+            // arm the nested sleep before destroying the original ring.
+            assert!(wait.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        }))?;
+        drop(a);
+        let result = b.block_on(timeout(Duration::from_secs(1), wait))??;
+        // the inner timer must still expire with the original error kind.
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        Ok(())
     }
 
     #[test]
