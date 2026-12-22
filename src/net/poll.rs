@@ -10,9 +10,15 @@ use std::task::{Context, Poll, ready};
 /// poll a nonblocking descriptor with one waiter per direction. clones
 /// share the socket but register independent wakers on the same worker.
 pub struct PollSocket<S> {
-    socket: Rc<S>,
+    pub(super) socket: Rc<S>,
     read: Option<Registration>,
     write: Option<Registration>,
+}
+
+impl<S: std::fmt::Debug> std::fmt::Debug for PollSocket<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.socket.fmt(f)
+    }
 }
 
 impl<S> Clone for PollSocket<S> {
@@ -29,6 +35,11 @@ impl<S> PollSocket<S> {
 
     pub(super) fn from_rc(socket: Rc<S>) -> Self {
         Self { socket, read: None, write: None }
+    }
+
+    pub(super) fn into_inner(self) -> Rc<S> {
+        // drop pending poll registrations before trying to unwrap the socket.
+        self.socket
     }
 
     /// access socket options or attempt an immediate operation.

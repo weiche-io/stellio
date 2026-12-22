@@ -7,6 +7,8 @@
 //! - wrap a preconfigured socket in [PollSocket] to drive a poll-based protocol.
 //!
 //! a pending operation never lends a caller's slice to the kernel.
+#[cfg(feature = "tokio")]
+mod compat;
 mod poll;
 mod udp;
 pub use self::poll::PollSocket;
@@ -58,13 +60,15 @@ impl TcpListener {
     }
 }
 
-/// an established stream owned by its local worker.
+/// an established stream owned by its local worker. the optional `tokio`
+/// feature implements `AsyncRead` and `AsyncWrite` on the Stellio ring.
+/// a Tokio runtime is not required.
 #[derive(Debug)]
-pub struct TcpStream(Rc<net::TcpStream>);
+pub struct TcpStream(PollSocket<net::TcpStream>);
 
 impl AsRawFd for TcpStream {
     fn as_raw_fd(&self) -> RawFd {
-        self.0.as_raw_fd()
+        self.0.socket.as_raw_fd()
     }
 }
 
@@ -86,11 +90,11 @@ impl TcpStream {
             Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => true,
             Err(e) => return Err(e),
         };
-        let stream = Self(Rc::new(socket.into()));
+        let stream = Self(PollSocket::new(socket.into()));
         if pending {
-            permit = wait(stream.0.clone(), libc::POLLOUT).holding(permit).await?;
+            permit = wait(stream.0.socket.clone(), libc::POLLOUT).holding(permit).await?;
             // a refused connection can also wake a writable poll.
-            if let Some(error) = stream.0.take_error()? {
+            if let Some(error) = stream.0.socket.take_error()? {
                 return Err(error);
             }
         }
@@ -100,55 +104,50 @@ impl TcpStream {
     /// take ownership of an established stream and put it in nonblocking mode.
     pub fn from_std(stream: net::TcpStream) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
-        Ok(Self(Rc::new(stream)))
-    }
-
-    /// adapt the stream to a poll-based protocol driver without duplicating the fd.
-    pub fn into_poll(self) -> PollSocket<net::TcpStream> {
-        PollSocket::from_rc(self.0)
+        Ok(Self(PollSocket::new(stream)))
     }
 
     /// return a nonblocking standard library stream. if a cancelled readiness
     /// poll still holds the socket, this duplicates the file descriptor.
     pub fn into_std(self) -> io::Result<net::TcpStream> {
-        Rc::try_unwrap(self.0).or_else(|stream| stream.try_clone())
+        Rc::try_unwrap(self.0.into_inner()).or_else(|stream| stream.try_clone())
     }
 
     /// return the local address of this connection.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.local_addr()
+        self.0.socket.local_addr()
     }
 
     /// return the remote address of this connection.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.0.peer_addr()
+        self.0.socket.peer_addr()
     }
 
     /// set `TCP_NODELAY`. enabling it disables Nagle's algorithm.
     pub fn set_nodelay(&self, enabled: bool) -> io::Result<()> {
-        self.0.set_nodelay(enabled)
+        self.0.socket.set_nodelay(enabled)
     }
 
     /// shut down one or both directions. [`Shutdown::Write`] keeps reads open.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        self.0.shutdown(how)
+        self.0.socket.shutdown(how)
     }
 
     /// wait for input respecting the current SO_RCVLOWAT threshold.
     pub async fn readable(&self) -> io::Result<()> {
-        wait(self.0.clone(), libc::POLLIN).await
+        wait(self.0.socket.clone(), libc::POLLIN).await
     }
 
     /// copy up to `buf.len()` bytes without consuming them. the next read
     /// can still receive the same bytes.
     pub async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
-        retry(&self.0, libc::POLLIN, || self.0.peek(buf)).await
+        retry(&self.0.socket, libc::POLLIN, || self.0.socket.peek(buf)).await
     }
 
     /// read into `buf` and return the byte count. zero for a nonempty buffer
     /// indicates end of stream.
     pub async fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        retry(&self.0, libc::POLLIN, || self.0.as_ref().read(buf)).await
+        retry(&self.0.socket, libc::POLLIN, || self.0.socket.as_ref().read(buf)).await
     }
 
     /// fill `buf` or return [`io::ErrorKind::UnexpectedEof`] on early EOF.
@@ -168,7 +167,7 @@ impl TcpStream {
     /// write a prefix of `buf` and return the byte count. use [Self::write_all]
     /// to retry short writes.
     pub async fn write(&self, buf: &[u8]) -> io::Result<usize> {
-        retry(&self.0, libc::POLLOUT, || self.0.as_ref().write(buf)).await
+        retry(&self.0.socket, libc::POLLOUT, || self.0.socket.as_ref().write(buf)).await
     }
 
     /// write all of `buf`. cancellation cannot undo an already written prefix.
@@ -182,10 +181,12 @@ impl TcpStream {
         mut permit: Option<RelayPermit>,
     ) -> io::Result<Option<RelayPermit>> {
         while !buf.is_empty() {
-            let n = match self.0.as_ref().write(buf) {
+            let n = match self.0.socket.as_ref().write(buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    permit = wait(self.0.clone(), libc::POLLOUT).holding(permit).await?;
+                    permit = wait(self.0.socket.clone(), libc::POLLOUT)
+                        .holding(permit)
+                        .await?;
                     continue;
                 }
                 result => result?,
