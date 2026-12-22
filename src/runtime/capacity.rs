@@ -40,7 +40,7 @@ pub struct Pressure {
     pub limit: usize,
     /// slots assigned to waiters, held by callers, running or draining.
     pub reserved: usize,
-    /// active relays awaiting their final completion.
+    /// active relays awaiting their final completion. zero after runtime drop.
     pub running: usize,
     /// peak number of tasks queued behind a polled task.
     pub ready: Option<usize>,
@@ -195,6 +195,8 @@ impl Handle {
     }
 
     pub(super) fn close(&self) {
+        // retiring the ring bypasses complete() for any remaining relays.
+        self.0.running.store(0, Relaxed);
         // keep outstanding permits visible to pressure until their owners drop.
         self.0.limit.store(0, Release);
     }

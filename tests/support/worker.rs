@@ -73,22 +73,26 @@ fn cancelling_the_awakened_head_passes_its_slot_to_the_next_relay() -> io::Resul
 
 #[test]
 fn shutdown_returns_assigned_slots_but_keeps_external_reservations() -> io::Result<()> {
-    let mut worker = Runtime::for_worker(2, 3, 4)?;
+    let mut worker = Runtime::for_worker(3, 3, 4)?;
     let handle = worker.handle();
     let remote = handle.try_reserve().unwrap();
     let held = handle.try_reserve().unwrap();
-    let pair = Pair::new()?;
+    let active = Pair::new()?;
+    let waiting = Pair::new()?;
     worker.block_on(async {
-        spawn(relay(pair.down, pair.up)).detach();
+        spawn(relay(active.down, active.up)).detach();
+        spawn(relay(waiting.down, waiting.up)).detach();
         yield_now().await;
         // stop the issuer after assignment but before the next poll.
         drop(held);
-        assert_eq!(handle.pressure().reserved, 2);
+        let load = handle.pressure();
+        assert_eq!((load.reserved, load.running), (3, 1));
     })?;
     drop(worker);
     // only the externally owned slot survives cancellation of the worker's tasks.
     let load = handle.pressure();
     assert_eq!((load.limit, load.reserved, load.available()), (0, 1, 0));
+    assert_eq!(load.running, 0);
     assert!(handle.try_reserve().is_none());
     std::thread::spawn(move || drop(remote)).join().unwrap();
     // reclaiming the final slot cannot reopen the worker.
