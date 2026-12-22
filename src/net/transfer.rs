@@ -3,10 +3,11 @@
 use super::super::runtime::{
     operation::{Submission, submit},
     request::{Message, Request},
+    socket::Stream,
 };
 use bytes::{Buf, Bytes, BytesMut};
 use std::{
-    io, net,
+    io,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll, ready},
@@ -45,13 +46,13 @@ impl Future for SendBytes {
 
 /// ordered gather writes. each short completion advances the slice cursor.
 pub struct SendBatch {
-    socket: Rc<net::TcpStream>,
+    socket: Rc<Stream>,
     first: usize,
     pending: Submission,
 }
 
 impl SendBatch {
-    pub(super) fn new(socket: Rc<net::TcpStream>, msg: Box<Message>) -> Self {
+    pub(super) fn new(socket: Rc<Stream>, msg: Box<Message>) -> Self {
         let pending = submit(socket.clone(), Request::Gather(msg), None);
         Self { socket, first: 0, pending }
     }

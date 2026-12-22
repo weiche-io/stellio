@@ -23,8 +23,9 @@ use std::rc::Rc;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::runtime::{
-    operation::submit,
+    operation::{shared, submit},
     request::{Message, Request},
+    socket::Stream,
 };
 use super::{Relay, RelayPermit, RelayStats, relay};
 
@@ -60,11 +61,11 @@ impl TcpListener {
     /// cancellation closes a connection if the kernel already accepted it.
     pub async fn accept(&self) -> io::Result<(TcpStream, SocketAddr)> {
         let (Request::Accept(Some(fd)), _, _) =
-            submit(self.0.clone(), Request::Accept(None), None).await?
+            shared(self.0.clone(), Request::Accept(None), None).await?
         else {
             unreachable!()
         };
-        let stream = TcpStream(Rc::new(fd.into()));
+        let stream = TcpStream(Stream::new(fd.into()));
         let peer = stream.peer_addr()?;
         Ok((stream, peer))
     }
@@ -74,11 +75,11 @@ impl TcpListener {
 /// kernel completes them. dropping a future requests cancellation, which can
 /// race a successful transfer. keep one operation per direction in flight.
 #[derive(Debug)]
-pub struct TcpStream(Rc<net::TcpStream>);
+pub struct TcpStream(Rc<Stream>);
 
 impl AsRawFd for TcpStream {
     fn as_raw_fd(&self) -> RawFd {
-        self.0.as_raw_fd()
+        self.0.socket.as_raw_fd()
     }
 }
 
@@ -94,7 +95,7 @@ impl TcpStream {
     ) -> io::Result<(Self, Option<RelayPermit>)> {
         let remote = SockAddr::from(address);
         let socket = Socket::new(remote.domain(), Type::STREAM, Some(Protocol::TCP))?;
-        let stream = Self(Rc::new(socket.into()));
+        let stream = Self(Stream::new(socket.into()));
         let (_, _, permit) =
             submit(stream.0.clone(), Request::Connect(Box::new(remote)), permit).await?;
         Ok((stream, permit))
@@ -103,30 +104,38 @@ impl TcpStream {
     /// adopt an established stream. io_uring handles waiting for socket progress.
     pub fn from_std(stream: net::TcpStream) -> io::Result<Self> {
         stream.set_nonblocking(false)?;
-        Ok(Self(Rc::new(stream)))
+        Ok(Self(Stream::new(stream)))
     }
 
-    /// return a nonblocking stream for handoff. a retiring request may still
-    /// own a reference to the original descriptor.
+    /// wait for discarded operations to retire before handing off the stream.
+    /// a live operation still owned by a caller returns ResourceBusy.
+    pub async fn settle(&self) -> io::Result<()> {
+        self.0.settle().await
+    }
+
+    /// transfer exclusive ownership as a nonblocking socket. returns ResourceBusy
+    /// while any operation, including an unpolled future, holds the socket.
     pub fn into_std(self) -> io::Result<net::TcpStream> {
-        let stream = Rc::try_unwrap(self.0).or_else(|stream| stream.try_clone())?;
+        let stream = Rc::try_unwrap(self.0)
+            .map_err(|_| io::ErrorKind::ResourceBusy)?
+            .socket;
         stream.set_nonblocking(true)?;
         Ok(stream)
     }
 
     /// return the local address of this connection.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.local_addr()
+        self.0.socket.local_addr()
     }
 
     /// return the remote address of this connection.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.0.peer_addr()
+        self.0.socket.peer_addr()
     }
 
     /// set `TCP_NODELAY`. enabling it disables Nagle's algorithm.
     pub fn set_nodelay(&self, enabled: bool) -> io::Result<()> {
-        self.0.set_nodelay(enabled)
+        self.0.socket.set_nodelay(enabled)
     }
 
     /// shut down one or both directions. [`Shutdown::Write`] keeps reads open.

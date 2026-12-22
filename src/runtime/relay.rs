@@ -89,6 +89,7 @@ impl Future for Relay {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let local = self.worker()?;
+        super::socket::check_owner(&self.owner)?;
         let mut relays = local.relays.borrow_mut();
         let entry = relays.get_mut(&self.id).unwrap();
         if let Some(report) = entry.result.take() {

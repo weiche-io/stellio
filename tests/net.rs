@@ -143,3 +143,52 @@ fn peek_waits_for_a_fragmented_preface() -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn tcp_direction_and_issuer_are_exclusive_until_retirement() -> std::io::Result<()> {
+    use bytes::BytesMut;
+    use std::{
+        io::{self, Write},
+        time::Duration,
+    };
+    use stellio::{
+        Runtime,
+        net::TcpStream,
+        time::{sleep, timeout},
+    };
+
+    let listener = std::net::TcpListener::bind("[::1]:0")?;
+    let mut peer = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let stream = TcpStream::from_std(listener.accept()?.0)?;
+    let mut home = Runtime::with_capacity(1)?;
+    let mut away = Runtime::with_capacity(1)?;
+    let mut rx = stream.recv(BytesMut::with_capacity(32));
+    home.block_on(async {
+        // a second reader must not race the one holding this direction.
+        assert!(futures::poll!(&mut rx).is_pending());
+        assert_eq!(
+            stream.read(&mut [0]).await.unwrap_err().kind(),
+            io::ErrorKind::ResourceBusy
+        );
+        sleep(Duration::from_millis(1)).await;
+    })?;
+    // replacing the issuer's waker would leave the foreign runtime asleep.
+    let err = away.block_on(timeout(Duration::from_secs(1), &mut rx))??.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    drop(rx);
+    home.block_on(timeout(Duration::from_secs(1), stream.settle()))???;
+    let socket = stream.into_std()?;
+    // the original operation cannot consume any bytes after a successful handoff.
+    peer.write_all(b"handoff")?;
+    away.block_on(async {
+        let stream = TcpStream::from_std(socket)?;
+        let mut data = [0; 7];
+        stream.read_exact(&mut data).await?;
+        assert_eq!(&data, b"handoff");
+        let mut op = stream.recv(BytesMut::with_capacity(8));
+        assert!(futures::poll!(&mut op).is_pending());
+        // a live operation forbids duplicating the fd behind the new owner.
+        assert_eq!(stream.into_std().unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        Ok::<_, io::Error>(())
+    })?
+}

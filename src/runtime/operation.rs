@@ -7,10 +7,11 @@ use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 
 use super::super::{Control, Event, Interest, POLL_CANCEL, uring};
+use super::socket::{Source, Stream, check_owner};
 use super::{Local, RelayPermit, current, request::Request};
 
 pub struct Entry {
-    socket: Rc<dyn AsRawFd>,
+    socket: Source,
     permit: Option<RelayPermit>,
     request: Request,
     submitted: bool,
@@ -137,6 +138,7 @@ impl Drop for Registration {
         let Some(entry) = waits.live.get_mut(&self.tag) else { return };
         // keep every address alive even while its SQE remains in the user SQ.
         if entry.submitted && entry.result.is_none() {
+            entry.socket.cancel();
             entry.waker = None;
             waits.pending.push_back(self.tag);
         } else {
@@ -148,11 +150,11 @@ impl Drop for Registration {
 }
 
 pub fn wait(socket: Rc<impl AsRawFd + 'static>, events: i16) -> Registration {
-    register(socket, Request::Poll(events as u32), None)
+    register(Source::Shared(socket), Request::Poll(events as u32), None)
 }
 
 fn register(
-    socket: Rc<dyn AsRawFd>,
+    socket: Source,
     request: Request,
     permit: Option<RelayPermit>,
 ) -> Registration {
@@ -183,16 +185,24 @@ fn register(
 // keep unpolled buffers outside the worker so constructing a future never
 // submits work and moving it before the first poll does not bind an issuer.
 pub enum Submission {
-    New(Rc<dyn AsRawFd>, Request, Option<RelayPermit>),
+    New(Source, Request, Option<RelayPermit>),
     Pending(Registration),
 }
 
 pub fn submit(
+    socket: Rc<Stream>,
+    request: Request,
+    permit: Option<RelayPermit>,
+) -> Submission {
+    Submission::New(Source::Tcp(socket, 0), request, permit)
+}
+
+pub fn shared(
     socket: Rc<dyn AsRawFd>,
     request: Request,
     permit: Option<RelayPermit>,
 ) -> Submission {
-    Submission::New(socket, request, permit)
+    Submission::New(Source::Shared(socket), request, permit)
 }
 
 impl Future for Submission {
@@ -201,6 +211,7 @@ impl Future for Submission {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let state = self.get_mut();
         if let Self::New(socket, request, permit) = state {
+            let lease = std::task::ready!(socket.acquire(request, cx))?;
             let request = std::mem::replace(request, Request::Poll(0));
             // no receive window or payload means no kernel operation, even
             // for a peek that would otherwise wait for the low watermark.
@@ -210,7 +221,7 @@ impl Future for Submission {
             {
                 return Poll::Ready(Ok((request, 0, permit.take())));
             }
-            *state = Self::Pending(register(socket.clone(), request, permit.take()));
+            *state = Self::Pending(register(lease, request, permit.take()));
         }
         let Self::Pending(registration) = state else { unreachable!() };
         registration.complete(cx)
@@ -223,6 +234,7 @@ impl Registration {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<(Request, usize, Option<RelayPermit>)>> {
         // a borrowed socket can survive shutdown of the issuing worker.
+        check_owner(&self.owner)?;
         let local = self.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
         let mut waits = local.waits.borrow_mut();
         let entry = waits.live.get_mut(&self.tag).unwrap();

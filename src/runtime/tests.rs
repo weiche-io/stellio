@@ -196,7 +196,7 @@ fn socket_cancellation_and_datagrams_share_the_batch() -> io::Result<()> {
                 super::super::net::UdpSocket::bind("[::1]:0".parse().unwrap())?
                     .into_multishot(8, 64)?;
             let permit = handle.try_reserve().unwrap();
-            let mut idle = Box::pin(operation::submit(
+            let mut idle = Box::pin(operation::shared(
                 socket.clone(),
                 request::Request::Poll(libc::POLLIN as u32),
                 Some(permit),
