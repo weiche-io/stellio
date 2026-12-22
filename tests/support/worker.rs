@@ -97,6 +97,64 @@ fn shutdown_returns_assigned_slots_but_keeps_external_reservations() -> io::Resu
     Ok(())
 }
 
+#[test]
+fn stopping_observations_leaves_the_admitted_relay_running() -> io::Result<()> {
+    use std::cell::Cell;
+    use stellio::net::TcpStream;
+
+    for index in [0, 1, 3] {
+        let mut worker = Runtime::for_worker(1, index, 4)?;
+        let handle = worker.handle();
+        let pair = Pair::new()?;
+        let permit = handle.try_reserve().unwrap();
+        let admitted = Cell::new(false);
+        let mut observations = 0;
+        let relay = permit.relay_observed(
+            TcpStream::from_std(pair.down)?,
+            TcpStream::from_std(pair.up)?,
+            Duration::from_millis(1),
+            |admission| {
+                // the callback sees the slot on the issuing ring.
+                assert_eq!(admission.driver, handle.pressure().driver);
+                assert_eq!(admission.concurrency, 1);
+                admitted.set(true);
+            },
+            |_| {
+                // progress belongs to the same active relay, even on a timer wake.
+                assert!(admitted.get());
+                assert!(handle.try_reserve().is_none());
+                observations += 1;
+                pair.client.shutdown(Shutdown::Write).unwrap();
+                pair.origin.shutdown(Shutdown::Write).unwrap();
+                false
+            },
+        );
+        worker.block_on(timeout(Duration::from_secs(2), relay))???;
+        // stopping observation must still allow both halves to reach EOF.
+        assert_eq!(observations, 1);
+        assert_eq!(handle.pressure().available(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_foreign_permit_cannot_spend_another_workers_slot() -> io::Result<()> {
+    use stellio::net::TcpStream;
+
+    let owner = Runtime::for_worker(1, 3, 4)?;
+    let mut other = Runtime::for_worker(1, 3, 4)?;
+    let permit = owner.handle().try_reserve().unwrap();
+    let pair = Pair::filled(9)?;
+    let relay =
+        permit.relay(TcpStream::from_std(pair.down)?, TcpStream::from_std(pair.up)?);
+    let err = other.block_on(relay)?.unwrap_err();
+    // rejecting the handoff must restore the source slot and leave the target idle.
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(owner.handle().pressure().available(), 1);
+    assert_eq!(other.handle().pressure().running, 0);
+    Ok(())
+}
+
 pub fn exercise() -> io::Result<()> {
     for index in [0, 1, 3] {
         let mut worker = Runtime::for_worker(2, index, 4)?;
