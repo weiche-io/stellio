@@ -103,11 +103,10 @@ fn panicking_destructor_cannot_leave_a_worker_draining() -> io::Result<()> {
 
     let mut runtime = Runtime::builder().capacity(1).driver(Driver::Splice).build()?;
     let handle = runtime.handle();
-    let _group = runtime.block_on(async {
+    let mut task = None;
+    runtime.block_on(async {
         let guard = PanicOnDrop;
-        let group = TaskGroup::new();
-        group.spawn(async move { drop(guard) });
-        group
+        task = Some(spawn(async move { drop(guard) }));
     })?;
     let result = catch_unwind(AssertUnwindSafe(|| runtime.shutdown()));
     // propagate the user panic, but leave no live issuer or open gate behind.

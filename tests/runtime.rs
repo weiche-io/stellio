@@ -7,14 +7,15 @@ use std::time::{Duration, Instant};
 use stellio::Driver;
 
 use stellio::time::{sleep, sleep_until, timeout};
-use stellio::{Runtime, TaskGroup, TaskSpawner, spawn, yield_now};
+use stellio::{Runtime, Task, spawn, yield_now};
 
 #[test]
 fn local_tasks_and_borrowed_roots() -> io::Result<()> {
     let mut runtime = Runtime::new()?;
     let value = Rc::new(Cell::new(0));
     let mut borrowed = 0;
-    let remaining = runtime.block_on(async {
+    let mut remaining = None;
+    runtime.block_on(async {
         let local = value.clone();
         let child = spawn(async move {
             let inner = spawn(async { 21 });
@@ -23,12 +24,10 @@ fn local_tasks_and_borrowed_roots() -> io::Result<()> {
         child.await.unwrap();
         borrowed = value.get();
         let local = value.clone();
-        let group = TaskGroup::new();
-        group.spawn(async move { local.set(9) });
-        group
+        remaining = Some(spawn(async move { local.set(9) }));
     })?;
-    // the group can carry ownership across root boundaries.
-    runtime.block_on(remaining.join())?;
+    // the task handle keeps work alive across root boundaries.
+    runtime.block_on(remaining.unwrap())?.unwrap();
     assert_eq!((borrowed, value.get()), (42, 9));
     Ok(())
 }
@@ -172,10 +171,10 @@ fn an_expired_timer_precedes_a_backlog_of_new_connections() -> io::Result<()> {
             seen.get()
         });
         yield_now().await;
-        let connections = TaskGroup::new();
+        let mut connections = Vec::new();
         for _ in 0..256 {
             let started = started.clone();
-            connections.spawn(async move { started.set(started.get() + 1) });
+            connections.push(spawn(async move { started.set(started.get() + 1) }));
         }
         (timer, connections)
     })?;
@@ -184,7 +183,7 @@ fn an_expired_timer_precedes_a_backlog_of_new_connections() -> io::Result<()> {
     std::thread::sleep(at.saturating_duration_since(Instant::now()));
     assert_eq!(runtime.block_on(timer)?.unwrap(), 0);
     assert_eq!(started.get(), 256);
-    runtime.block_on(connections.join())?;
+    runtime.block_on(futures::future::try_join_all(connections))?.unwrap();
     Ok(())
 }
 
@@ -369,18 +368,16 @@ fn panicking_tasks_retire_before_the_worker_is_reentered() -> io::Result<()> {
 
 #[test]
 fn cancellation_drops_the_future_outside_the_task_table() -> io::Result<()> {
-    struct OnDrop(Rc<Cell<bool>>, TaskSpawner);
+    struct OnDrop(Rc<Cell<Option<Task<()>>>>);
     impl Drop for OnDrop {
         fn drop(&mut self) {
-            let done = self.0.clone();
-            self.1.spawn(async move { done.set(true) });
+            self.0.set(Some(spawn(async {})));
         }
     }
 
     Runtime::with_capacity(1)?.block_on(async {
-        let done = Rc::new(Cell::new(false));
-        let cleanup = TaskGroup::new();
-        let guard = OnDrop(done.clone(), cleanup.spawner());
+        let cleanup = Rc::new(Cell::new(None));
+        let guard = OnDrop(cleanup.clone());
         let task = spawn(async move {
             pending::<()>().await;
             drop(guard);
@@ -388,8 +385,29 @@ fn cancellation_drops_the_future_outside_the_task_table() -> io::Result<()> {
         yield_now().await;
         task.abort();
         let _ = task.await;
-        cleanup.join().await;
         // a destructor must be free to allocate another slot during retirement.
-        assert!(done.get());
+        cleanup.take().unwrap().await.unwrap();
+    })
+}
+
+#[test]
+fn dropping_the_owner_cancels_unpolled_and_parked_work() -> io::Result<()> {
+    Runtime::with_capacity(1)?.block_on(async {
+        let owner = Rc::new(());
+        let first = owner.clone();
+        let parked = spawn(async move {
+            pending::<()>().await;
+            drop(first);
+        });
+        yield_now().await;
+        let second = owner.clone();
+        let fresh = spawn(async move {
+            drop(second);
+            panic!("cancelled before first poll");
+        });
+        drop([parked, fresh]);
+        yield_now().await;
+        // neither a missing wake nor a queued first poll may retain the payload.
+        assert_eq!(Rc::strong_count(&owner), 1);
     })
 }
