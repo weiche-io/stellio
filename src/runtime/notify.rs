@@ -306,11 +306,45 @@ pub fn urgent(deadline: Option<Instant>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Runtime, current};
+    use super::super::super::net::UdpSocket;
+    use super::super::{Runtime, RuntimeState, current};
     use super::*;
     use std::future::poll_fn;
     use std::io::Read;
     use std::task::Poll;
+
+    #[test]
+    fn timer_failure_stops_both_normal_turns_and_udp_drain() -> io::Result<()> {
+        for draining in [false, true] {
+            let mut runtime = Runtime::for_worker(1, 3, 4)?;
+            let handle = runtime.handle();
+            let mut receiver = runtime.block_on(async {
+                let mut listener =
+                    UdpSocket::bind("[::]:0".parse().unwrap())?.into_multishot(4, 512)?;
+                // leave a live kernel receive on the ring before breaking the timer.
+                let addr = (std::net::Ipv6Addr::LOCALHOST, listener.local_addr()?.port());
+                std::net::UdpSocket::bind("[::]:0")?.send_to(b"ready", addr)?;
+                listener.recv().await?;
+                Ok::<_, io::Error>(listener)
+            })??;
+            // an eventfd is owned and valid but cannot be armed as a timerfd.
+            let worker = runtime.worker.as_mut().unwrap();
+            worker.clock.timer = worker.local.ready.remote.event.try_clone()?;
+            let result = if draining {
+                runtime.shutdown()
+            } else {
+                runtime.block_on(super::super::time::sleep(Duration::from_secs(1)))
+            };
+            // either path must force retirement and leave the receiver inert.
+            assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+            assert_eq!(handle.state(), RuntimeState::Failed);
+            assert!(handle.try_reserve().is_none());
+            let error =
+                futures::executor::block_on(receiver.recv()).map(drop).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        }
+        Ok(())
+    }
 
     #[test]
     fn local_and_remote_wakes_coalesce_in_either_order() -> io::Result<()> {

@@ -9,6 +9,8 @@ mod pressure;
 pub mod readiness;
 mod relay;
 mod task;
+#[cfg(test)]
+mod tests;
 pub mod time;
 
 pub use self::relay::{Admission, relay};
