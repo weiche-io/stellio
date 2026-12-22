@@ -218,15 +218,7 @@ impl Backend for Multishot {
                 short_sends: lane.short_sends,
             })
         };
-        let report = RelayStats {
-            upload: transfer.lanes[0].bytes,
-            download: transfer.lanes[1].bytes,
-            enters: 0,
-            completions: transfer.completions,
-            read_waits: 0,
-            write_waits: 0,
-            multishot: Some([stats(0)?, stats(1)?]),
-        };
-        Ok(Ok(report))
+        let buffers = Some([stats(0)?, stats(1)?]);
+        Ok(Ok(RelayStats { progress: self.progress(slot), enters: 0, buffers }))
     }
 }

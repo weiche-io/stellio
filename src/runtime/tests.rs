@@ -151,7 +151,7 @@ fn stale_cancellation_cannot_shut_down_a_reused_slot() -> io::Result<()> {
             client.shutdown(Shutdown::Write)?;
             server.shutdown(Shutdown::Write)?;
             let stats = next.await?;
-            assert_eq!((stats.upload, stats.download), (2, 4));
+            assert_eq!((stats.progress.upload, stats.progress.download), (2, 4));
             Ok::<_, io::Error>(())
         }))???;
     }

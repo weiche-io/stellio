@@ -13,7 +13,7 @@ mod task;
 mod tests;
 pub mod time;
 
-pub use self::relay::{Admission, relay};
+pub use self::relay::{Admission, Relay, relay};
 pub use self::task::{JoinError, Task, spawn, yield_now};
 
 use std::cell::{Cell, RefCell};

@@ -4,10 +4,9 @@ use std::net::TcpStream;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use super::super::{Driver, RelayProgress, RelayStats};
-use super::{Handle, Local, RelayPermit, current};
+use super::{CURRENT, Handle, Local, RelayPermit};
 
 /// backend driver and active relay count recorded when a relay is admitted.
 #[derive(Clone, Copy, Debug)]
@@ -22,15 +21,39 @@ pub struct Completion {
     result: Option<Result<RelayStats>>,
     waker: Option<Waker>,
     permit: Option<RelayPermit>,
+    abandoned: bool,
 }
 
-struct Request {
+/// an admitted, worker-local transfer. the ring can make progress before
+/// the first poll. dropping this future cancels both halves, retaining the
+/// reservation until the last kernel completion.
+#[must_use = "dropping an admitted relay cancels it"]
+pub struct Relay {
+    admission: Admission,
     owner: Weak<Local>,
     id: u64,
     slot: usize,
 }
 
-impl Request {
+impl Relay {
+    /// driver and concurrency recorded when the slot was assigned.
+    pub fn admission(&self) -> Admission {
+        self.admission
+    }
+
+    /// read cumulative progress without installing a timer. after a successful
+    /// drain the final sample remains available until the result is consumed.
+    /// returns none after failure, worker teardown or consumption.
+    pub fn progress(&self) -> Option<RelayProgress> {
+        let local = self.owner.upgrade()?;
+        let relays = local.relays.borrow();
+        // the physical slot may already belong to a different transfer.
+        if let Some(result) = &relays.get(&self.id)?.result {
+            return result.as_ref().ok().map(|stats| stats.progress);
+        }
+        local.pool.borrow_mut().progress(self.slot).ok()
+    }
+
     fn worker(&self) -> Result<Rc<Local>> {
         // a borrowed relay can be polled after the original ring was retired.
         self.owner
@@ -47,10 +70,11 @@ impl Local {
         let permit = entry.permit.take();
         let wake = entry.waker.take();
         self.handle.finish();
-        if wake.is_some() {
-            entry.result = Some(report);
-        } else {
+        // an admitted relay may finish before anyone registers a waker.
+        if entry.abandoned {
             relays.remove(&id);
+        } else {
+            entry.result = Some(report);
         }
         drop(relays);
         drop(permit);
@@ -60,7 +84,7 @@ impl Local {
     }
 }
 
-impl Future for Request {
+impl Future for Relay {
     type Output = Result<RelayStats>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -81,7 +105,7 @@ impl Future for Request {
     }
 }
 
-impl Drop for Request {
+impl Drop for Relay {
     fn drop(&mut self) {
         let Some(owner) = self.owner.upgrade() else { return };
         let mut relays = owner.relays.borrow_mut();
@@ -91,6 +115,7 @@ impl Drop for Request {
             relays.remove(&self.id);
         } else {
             // cancel I/O, retaining ownership until the final CQE.
+            entry.abandoned = true;
             let waker = entry.waker.take();
             owner.pool.borrow().cancel(self.slot, self.id);
             drop(relays);
@@ -104,17 +129,23 @@ impl Drop for Request {
 /// shuts down both sockets. do not perform concurrent I/O on these streams.
 pub async fn relay(client: TcpStream, upstream: TcpStream) -> Result<RelayStats> {
     let permit = Handle::current().reserve().await?;
-    let (request, _) = permit.admit([client, upstream])?;
-    request.await
+    permit.admit([client, upstream])?.await
 }
 
 impl RelayPermit {
-    fn admit(self, streams: [TcpStream; 2]) -> Result<(Request, Admission)> {
-        let local = current();
+    fn issuer(&self) -> Result<Rc<Local>> {
+        let local = CURRENT
+            .with_borrow(Weak::upgrade)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
         // handle identity protects the destination's physical slot budget.
         if !self.belongs_to(&local.handle) {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
+        Ok(local)
+    }
+
+    fn admit(self, streams: [TcpStream; 2]) -> Result<Relay> {
+        let local = self.issuer()?;
         let id = local.id();
         let mut ring = local.pool.borrow_mut();
         let slot = ring.admit(id, streams)?;
@@ -123,56 +154,25 @@ impl RelayPermit {
             concurrency: ring.running(),
         };
         local.handle.start();
-        // the issuer polls the request before it can drive the ring again.
-        local
-            .relays
-            .borrow_mut()
-            .insert(id, Completion { result: None, waker: None, permit: Some(self) });
-        Ok((Request { owner: Rc::downgrade(&local), id, slot }, admission))
+        local.relays.borrow_mut().insert(
+            id,
+            Completion {
+                result: None,
+                waker: None,
+                permit: Some(self),
+                abandoned: false,
+            },
+        );
+        Ok(Relay { owner: Rc::downgrade(&local), id, slot, admission })
     }
 
-    /// consume this permit to relay `client` and `upstream` on the owning worker
-    /// without waiting in the admission queue. using a different worker returns
-    /// [`InvalidInput`](std::io::ErrorKind::InvalidInput).
-    pub async fn relay(
+    /// admit both connected streams immediately. call inside the issuing worker.
+    /// returns [std::io::ErrorKind::InvalidInput] on a foreign worker.
+    pub fn relay(
         self,
         client: super::super::net::TcpStream,
         upstream: super::super::net::TcpStream,
-    ) -> Result<RelayStats> {
-        let (request, _) = self.admit([client.into_std()?, upstream.into_std()?])?;
-        request.await
-    }
-
-    /// consume this permit to relay `client` and `upstream` while periodically
-    /// reporting progress. `on_admit` runs once when the relay acquires a slot.
-    /// `on_progress` runs after each `period` while the relay is pending.
-    /// returning `false` stops observations and lets the relay run to completion.
-    /// a zero period returns [`InvalidInput`](std::io::ErrorKind::InvalidInput).
-    pub async fn relay_observed(
-        self,
-        client: super::super::net::TcpStream,
-        upstream: super::super::net::TcpStream,
-        period: Duration,
-        on_admit: impl FnOnce(Admission),
-        mut on_progress: impl FnMut(RelayProgress) -> bool,
-    ) -> Result<RelayStats> {
-        // a zero duration would keep polling without giving the ring a turn.
-        if period.is_zero() {
-            return Err(std::io::ErrorKind::InvalidInput.into());
-        }
-        let (mut request, admission) =
-            self.admit([client.into_std()?, upstream.into_std()?])?;
-        on_admit(admission);
-        loop {
-            // poll the result first. a completed slot may already be in use again.
-            if let Ok(result) = super::time::timeout(period, &mut request).await {
-                return result;
-            }
-            let progress = request.worker()?.pool.borrow_mut().progress(request.slot)?;
-            // a revoked observation must not keep waking an idle relay.
-            if !on_progress(progress) {
-                return request.await;
-            }
-        }
+    ) -> Result<Relay> {
+        self.admit([client.into_std()?, upstream.into_std()?])
     }
 }

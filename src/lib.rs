@@ -26,8 +26,8 @@
 //!         .ok_or(io::ErrorKind::WouldBlock)?;
 //!     let (server, permit) =
 //!         timeout(Duration::from_secs(2), permit.connect(upstream)).await??;
-//!     let stats = permit.relay(client, server).await?;
-//!     println!("sent {} bytes, received {} bytes", stats.upload, stats.download);
+//!     let stats = permit.relay(client, server)?.await?;
+//!     println!("sent {} bytes, received {} bytes", stats.progress.upload, stats.progress.download);
 //!     Ok::<_, io::Error>(())
 //! })??;
 //! # Ok(())
@@ -36,8 +36,8 @@
 //!
 //! if both streams are already connected, [`TcpStream::relay`](net::TcpStream::relay)
 //! waits for capacity. [relay] does the same for [`std::net::TcpStream`].
-//! for long connections, [RelayPermit::relay_observed] reports [Admission]
-//! and periodic [RelayProgress] before returning [RelayStats].
+//! [RelayPermit::relay] admits a [Relay] immediately. query [Relay::admission]
+//! and [Relay::progress] before awaiting its final [RelayStats].
 //!
 //! # receive UDP batches
 //!
@@ -80,8 +80,8 @@ use std::io;
 pub use self::driver::Driver;
 pub use self::multishot::BufferStats;
 pub use self::runtime::{
-    Admission, Builder, Capacity, Handle, JoinError, Pressure, RelayPermit, Runtime,
-    RuntimeState, Task, Telemetry, relay, spawn, time, yield_now,
+    Admission, Builder, Capacity, Handle, JoinError, Pressure, Relay, RelayPermit,
+    Runtime, RuntimeState, Task, Telemetry, relay, spawn, time, yield_now,
 };
 
 /// return `true` when `error` represents an expected TCP peer close during I/O
@@ -180,7 +180,7 @@ impl Probe {
     }
 }
 
-/// cumulative counters from [RelayPermit::relay_observed], measured at the client
+/// cumulative counters from [Relay::progress], measured at the client
 /// socket. the EOF flags track its read and write halves independently.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RelayProgress {
@@ -209,18 +209,10 @@ pub struct RelayProgress {
 /// summary statistics returned when a full-duplex TCP relay completes.
 #[derive(Debug)]
 pub struct RelayStats {
-    /// bytes transferred from client to upstream.
-    pub upload: u64,
-    /// bytes transferred from upstream to client.
-    pub download: u64,
+    /// final sample in the same units as [Relay::progress].
+    pub progress: RelayProgress,
     /// `io_uring_enter` calls while this relay was active (shared with concurrent relays).
     pub enters: u64,
-    /// total `io_uring` completions processed for this relay.
-    pub completions: u64,
-    /// readiness waits on reads (splice drivers only).
-    pub read_waits: u32,
-    /// readiness waits on writes (splice drivers only).
-    pub write_waits: u32,
     /// per-direction `[upload, download]` buffer stats for [Driver::Multishot].
-    pub multishot: Option<[BufferStats; 2]>,
+    pub buffers: Option<[BufferStats; 2]>,
 }

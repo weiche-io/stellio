@@ -202,7 +202,7 @@ fn a_permit_stays_charged_until_the_cancelled_slot_drains() -> io::Result<()> {
         let permit = permit.holding(done);
         let client = TcpStream::from_std(listener.accept()?.0)?;
         let server = TcpStream::from_std(listener.accept()?.0)?;
-        let mut pending = Box::pin(permit.relay(client, server));
+        let mut pending = Box::pin(permit.relay(client, server)?);
         // submit and let the kernel arm receives before cancelling the task.
         assert!(futures::poll!(&mut pending).is_pending());
         sleep(Duration::from_millis(2)).await;

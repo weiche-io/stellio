@@ -86,7 +86,7 @@ pub fn exercise() -> Result<()> {
         server.await.unwrap()?;
         let report = proxy.await.unwrap()?;
         // the replayed prefix is not part of the relay counter.
-        assert_eq!((report.upload, report.download), (8 << 20, 9));
+        assert_eq!((report.progress.upload, report.progress.download), (8 << 20, 9));
         Ok::<_, io::Error>(())
     })??;
     Ok(())

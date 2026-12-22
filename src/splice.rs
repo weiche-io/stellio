@@ -123,15 +123,10 @@ impl<E: Engine> Backend for Splice<E> {
         if let Some(errno) = batch.failed() {
             return Ok(Err(io::Error::from_raw_os_error(errno)));
         }
-        let [up, down] = &batch.branches;
         Ok(Ok(RelayStats {
-            upload: up.bytes,
-            download: down.bytes,
+            progress: self.progress(id),
             enters: 0,
-            completions: up.completions + down.completions,
-            read_waits: up.read_waits + down.read_waits,
-            write_waits: up.write_waits + down.write_waits,
-            multishot: None,
+            buffers: None,
         }))
     }
 }

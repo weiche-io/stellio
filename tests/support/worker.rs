@@ -66,7 +66,7 @@ fn cancelling_the_awakened_head_passes_its_slot_to_the_next_relay() -> io::Resul
         // cancellation must wake the next relay without another release.
         assert!(handle.try_reserve().is_none());
         let stats = timeout(Duration::from_secs(2), next).await?.unwrap()?;
-        assert_eq!((stats.upload, stats.download), (4096, 8192));
+        assert_eq!((stats.progress.upload, stats.progress.download), (4096, 8192));
         assert_eq!(handle.capacity().available(), 1);
         Ok(())
     })?
@@ -137,40 +137,42 @@ fn borrowed_io_reports_shutdown_when_polled_again() -> io::Result<()> {
 }
 
 #[test]
-fn stopping_observations_leaves_the_admitted_relay_running() -> io::Result<()> {
-    use std::cell::Cell;
+fn an_unpolled_relay_retains_its_final_sample_across_slot_reuse() -> io::Result<()> {
     use stellio::net::TcpStream;
 
     for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
         let mut worker = Runtime::builder().capacity(1).prefer(driver).build()?;
         let handle = worker.handle();
-        let pair = Pair::new()?;
-        let permit = handle.try_reserve().unwrap();
-        let admitted = Cell::new(false);
-        let mut observations = 0;
-        let relay = permit.relay_observed(
-            TcpStream::from_std(pair.down)?,
-            TcpStream::from_std(pair.up)?,
-            Duration::from_millis(1),
-            |admission| {
-                // the callback sees the slot on the issuing ring.
-                assert_eq!(admission.driver, handle.driver());
-                assert_eq!(admission.concurrency, 1);
-                admitted.set(true);
-            },
-            |_| {
-                // progress belongs to the same active relay, even on a timer wake.
-                assert!(admitted.get());
-                assert!(handle.try_reserve().is_none());
-                observations += 1;
-                pair.client.shutdown(Shutdown::Write).unwrap();
-                pair.origin.shutdown(Shutdown::Write).unwrap();
-                false
-            },
-        );
-        worker.block_on(timeout(Duration::from_secs(2), relay))???;
-        // stopping observation must still allow both halves to reach EOF.
-        assert_eq!(observations, 1);
+        let pair = Pair::filled(33)?;
+        let next = Pair::new()?;
+        worker.block_on(timeout(Duration::from_secs(2), async {
+            let old = handle
+                .try_reserve()
+                .unwrap()
+                .relay(TcpStream::from_std(pair.down)?, TcpStream::from_std(pair.up)?)?;
+            // admission is synchronous. allow the ring to drain before the first poll.
+            assert_eq!(old.admission().driver, handle.driver());
+            assert_eq!(old.admission().concurrency, 1);
+            while handle.capacity().running != 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let mut live = handle
+                .try_reserve()
+                .unwrap()
+                .relay(TcpStream::from_std(next.down)?, TcpStream::from_std(next.up)?)?;
+            // a timer can stop observing without cancelling the live transfer.
+            assert!(timeout(Duration::from_millis(1), &mut live).await.is_err());
+            assert_eq!(live.progress().unwrap().upload, 0);
+            let snapshot = old.progress().unwrap();
+            assert_eq!((snapshot.upload, snapshot.download), (4096, 8192));
+            assert!(snapshot.up_eof && snapshot.down_eof);
+            assert_eq!(old.await?.progress, snapshot);
+            next.client.shutdown(Shutdown::Write)?;
+            next.origin.shutdown(Shutdown::Write)?;
+            live.await?;
+            Ok::<_, io::Error>(())
+        }))???;
+        // both reservations must have returned even with a reused slot.
         assert_eq!(handle.capacity().available(), 1);
     }
     Ok(())
@@ -184,9 +186,13 @@ fn a_foreign_permit_cannot_spend_another_workers_slot() -> io::Result<()> {
     let mut other = Runtime::builder().capacity(1).driver(Driver::Splice).build()?;
     let permit = owner.handle().try_reserve().unwrap();
     let pair = Pair::filled(9)?;
-    let relay =
-        permit.relay(TcpStream::from_std(pair.down)?, TcpStream::from_std(pair.up)?);
-    let err = other.block_on(relay)?.unwrap_err();
+    let err = other
+        .block_on(async {
+            permit
+                .relay(TcpStream::from_std(pair.down)?, TcpStream::from_std(pair.up)?)
+                .map(drop)
+        })?
+        .unwrap_err();
     // rejecting the handoff must restore the source slot and leave the target idle.
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     assert_eq!(owner.handle().capacity().available(), 1);
@@ -208,7 +214,7 @@ fn a_reset_releases_the_only_slot_without_retiring_the_ring() -> io::Result<()> 
             // a peer failure must leave the same ring usable with fresh buffers.
             assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
             let report = relay(next.down, next.up).await?;
-            assert_eq!((report.upload, report.download), (4096, 8192));
+            assert_eq!((report.progress.upload, report.progress.download), (4096, 8192));
             Ok::<_, io::Error>(())
         }))???;
         check(&mut next.client, 17, 8192)?;
@@ -301,7 +307,7 @@ fn transfer(worker: &mut Runtime) -> io::Result<()> {
         assert!(idle_task.await.is_err());
         let report = fast_task.await.unwrap().unwrap();
         // the first freed slot must serve the queued connection while slow stays open.
-        assert_eq!((report.upload, report.download), (4096, 8192));
+        assert_eq!((report.progress.upload, report.progress.download), (4096, 8192));
         slow_task.abort();
         assert!(slow_task.await.is_err());
         report
@@ -309,7 +315,7 @@ fn transfer(worker: &mut Runtime) -> io::Result<()> {
     // check contents outside the worker, even if a peer were to stall.
     check(&mut fast.client, 7, 8192)?;
     check(&mut fast.origin, !7, 4096)?;
-    if let Some(lanes) = report.multishot {
+    if let Some(lanes) = report.buffers {
         // the first idle transfer and the short prefix leave both groups free.
         for lane in lanes {
             assert_eq!(lane.available, 8);
@@ -332,7 +338,7 @@ fn transfer(worker: &mut Runtime) -> io::Result<()> {
         let report = task.await.unwrap().unwrap();
         busy.abort();
         // a permanently runnable local future cannot starve socket completions.
-        assert_eq!((report.upload, report.download), (4096, 8192));
+        assert_eq!((report.progress.upload, report.progress.download), (4096, 8192));
     })?;
     check(&mut next.client, 42, 8192)?;
     check(&mut next.origin, !42, 4096)?;
@@ -370,7 +376,7 @@ pub fn windows() -> io::Result<()> {
             let report = relay(second.down, second.up).await?;
             check(&mut second.client, 3, 8192)?;
             check(&mut second.origin, !3, 4096)?;
-            if let Some(lanes) = report.multishot {
+            if let Some(lanes) = report.buffers {
                 // while held, only private pages are free. after cancellation both
                 // groups must return with the nonzero cursors of the previous owner.
                 for lane in lanes {
