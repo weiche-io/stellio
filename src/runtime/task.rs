@@ -1,4 +1,4 @@
-//! only the signal crosses threads. even a detached future stays local.
+//! only the signal crosses threads. every future stays local and has an owner.
 mod group;
 pub use group::{TaskGroup, TaskSpawner};
 
@@ -72,8 +72,8 @@ impl Drop for Retire<'_> {
 /// the result of a local future scheduled by [spawn].
 ///
 /// await the task to get its output or a [JoinError]. dropping a pending task
-/// requests cancellation. use [Task::detach] to let it run independently.
-#[must_use = "await the task or explicitly detach it"]
+/// requests cancellation. use [TaskGroup] for children without individual results.
+#[must_use = "dropping the task requests cancellation"]
 pub struct Task<T> {
     receiver: oneshot::Receiver<T>,
     runnable: Weak<Runnable>,
@@ -84,12 +84,6 @@ impl<T> Task<T> {
     /// future to be dropped. an already completed task keeps its result.
     pub fn abort(&self) {
         abort(&self.runnable);
-    }
-
-    /// discard the result and let the worker keep polling the future.
-    /// the task still needs the runtime to be driven by [super::Runtime::block_on].
-    pub fn detach(mut self) {
-        self.runnable = Weak::new();
     }
 }
 
@@ -112,7 +106,7 @@ impl<T> Future for Task<T> {
 }
 
 /// schedule a future on the current worker. it can capture local values such
-/// as `Rc`. keep the returned [Task] alive or call [Task::detach].
+/// as `Rc`. keep the returned [Task] alive until the work should stop.
 ///
 /// # panics
 ///

@@ -80,14 +80,15 @@ fn shutdown_returns_assigned_slots_but_keeps_external_reservations() -> io::Resu
     let held = handle.try_reserve().unwrap();
     let active = Pair::new()?;
     let waiting = Pair::new()?;
-    worker.block_on(async {
-        spawn(relay(active.down, active.up)).detach();
-        spawn(relay(waiting.down, waiting.up)).detach();
+    let _relays = worker.block_on(async {
+        let active = spawn(relay(active.down, active.up));
+        let waiting = spawn(relay(waiting.down, waiting.up));
         yield_now().await;
         // stop the issuer after assignment but before the next poll.
         drop(held);
         let load = handle.capacity();
         assert_eq!((load.reserved, load.running), (3, 1));
+        (active, waiting)
     })?;
     drop(worker);
     // only the externally owned slot survives cancellation of the worker's tasks.
