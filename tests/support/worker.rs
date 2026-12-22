@@ -394,3 +394,36 @@ pub fn windows() -> io::Result<()> {
         Ok::<_, io::Error>(())
     }))??
 }
+
+#[test]
+fn session_replays_prefix_once_before_starting_the_relay() -> io::Result<()> {
+    use stellio::net::{TcpListener, TcpStream};
+    let mut worker = Runtime::with_capacity(1)?;
+    let listener = TcpListener::bind("[::1]:0".parse().unwrap())?;
+    let (mut peer, client) = pair(Ipv4Addr::LOCALHOST.into())?;
+    peer.write_all(b"body")?;
+    peer.shutdown(Shutdown::Write)?;
+    worker.block_on(timeout(Duration::from_secs(2), async {
+        let handle = stellio::Handle::current();
+        let session = handle.try_reserve().unwrap().bind(TcpStream::from_std(client)?)?;
+        let session = session.connect(listener.local_addr()?).await?;
+        session.upstream().set_nodelay(true)?;
+        let (server, _) = listener.accept().await?;
+        let session = session.write_prefix(b"header").await?;
+        // a bound session owns capacity without publishing a running transfer.
+        assert_eq!(handle.capacity().running, 0);
+        assert!(handle.try_reserve().is_none());
+        let mut relay = session.relay()?;
+        let mut data = [0; 10];
+        server.read_exact(&mut data).await?;
+        // only the body belongs to the transfer counters.
+        assert_eq!(&data, b"headerbody");
+        assert_eq!(relay.progress().unwrap().upload, 4);
+        server.shutdown(Shutdown::Write)?;
+        let stats = (&mut relay).await?;
+        assert_eq!(stats.progress.upload, 4);
+        assert!(relay.progress().is_none());
+        assert_eq!(handle.capacity().available(), 1);
+        Ok::<_, io::Error>(())
+    }))??
+}

@@ -88,17 +88,20 @@ impl Registration {
             self.await?;
             return Ok(None);
         }
-        current().waits.borrow_mut().live.get_mut(&self.tag).unwrap().permit = permit;
+        // a suspended registration can outlive its issuer. never use a
+        // coincidentally equal tag on the runtime that resumes the caller.
+        let owner = || self.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe);
+        owner()?.waits.borrow_mut().live.get_mut(&self.tag).unwrap().permit = permit;
         (&mut self).await?;
-        let guard = current()
+        let local = self.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+        Ok(local
             .waits
             .borrow_mut()
             .live
             .get_mut(&self.tag)
             .unwrap()
             .permit
-            .take();
-        Ok(guard)
+            .take())
     }
 }
 

@@ -278,11 +278,13 @@ fn setup_credit_survives_a_cancelled_socket_poll() -> io::Result<()> {
         let permit = handle.try_reserve().unwrap();
         let upstream = stellio::net::TcpStream::from_std(socket)?;
         let bytes = vec![0; 1024 * 1024];
-        let mut prefix = Box::pin(permit.write_all(&upstream, &bytes));
+        let _client = std::net::TcpStream::connect(listener.local_addr()?)?;
+        let client = stellio::net::TcpStream::from_std(listener.accept()?.0)?;
+        let setup = permit.bind(client)?.with_upstream(upstream);
+        let mut prefix = Box::pin(setup.write_prefix(&bytes));
         // keep polling until the receiver window closes and a poll is submitted.
         assert!(timeout(Duration::from_millis(20), &mut prefix).await.is_err());
         drop(prefix);
-        drop(upstream);
         // cancellation does not free the credit until the original poll retires.
         assert_eq!(handle.capacity().running, 0);
         assert!(handle.try_reserve().is_none());

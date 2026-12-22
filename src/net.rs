@@ -20,7 +20,7 @@ use std::rc::Rc;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::runtime::readiness::wait;
-use super::{RelayPermit, RelayStats, relay};
+use super::{Relay, RelayPermit, RelayStats, relay};
 
 /// a local TCP listener. an unspecified IPv6 address also accepts IPv4 peers.
 pub struct TcpListener(Rc<net::TcpListener>);
@@ -206,18 +206,58 @@ impl TcpStream {
     }
 }
 
+/// a reserved client before or after establishing an upstream connection.
+/// setup consumes the session so cancellation cannot reuse a partially written
+/// prefix or return a reservation while its readiness poll is still in flight.
+pub struct Session<U = ()> {
+    client: TcpStream,
+    upstream: U,
+    permit: RelayPermit,
+}
+
 impl RelayPermit {
-    /// connect to `address` while keeping this permit reserved. if the future
-    /// is dropped mid-connect, the permit stays charged until the kernel poll
-    /// drains. on success, returns the connected stream and the permit.
-    pub async fn connect(self, address: SocketAddr) -> io::Result<(TcpStream, Self)> {
-        let (socket, permit) = TcpStream::opening(address, Some(self)).await?;
-        Ok((socket, permit.unwrap()))
+    /// bind a client on the worker that granted the reservation.
+    pub fn bind(self, client: TcpStream) -> io::Result<Session> {
+        self.check_owner()?;
+        Ok(Session { client, upstream: (), permit: self })
+    }
+}
+
+impl Session {
+    /// connect upstream while retaining the reservation through cancellation.
+    pub async fn connect(self, address: SocketAddr) -> io::Result<Session<TcpStream>> {
+        self.permit.check_owner()?;
+        let (upstream, permit) = TcpStream::opening(address, Some(self.permit)).await?;
+        Ok(Session {
+            client: self.client,
+            upstream,
+            permit: permit.unwrap(),
+        })
     }
 
-    /// write `bytes` to `socket` while keeping this permit reserved.
-    pub async fn write_all(self, socket: &TcpStream, bytes: &[u8]) -> io::Result<Self> {
-        Ok(socket.prefix(bytes, Some(self)).await?.unwrap())
+    /// adopt an already connected upstream for setup before relay admission.
+    pub fn with_upstream(self, upstream: TcpStream) -> Session<TcpStream> {
+        Session { client: self.client, upstream, permit: self.permit }
+    }
+}
+
+impl Session<TcpStream> {
+    /// access the upstream socket for protocol setup and socket options.
+    pub fn upstream(&self) -> &TcpStream {
+        &self.upstream
+    }
+
+    /// forward bytes consumed during routing. dropping the future abandons
+    /// the session and keeps the slot charged through any pending poll.
+    pub async fn write_prefix(mut self, bytes: &[u8]) -> io::Result<Self> {
+        self.permit.check_owner()?;
+        self.permit = self.upstream.prefix(bytes, Some(self.permit)).await?.unwrap();
+        Ok(self)
+    }
+
+    /// start forwarding both halves on the owning worker.
+    pub fn relay(self) -> io::Result<Relay> {
+        self.permit.relay(self.client, self.upstream)
     }
 }
 

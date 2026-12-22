@@ -96,8 +96,8 @@ impl Capacity {
 /// one TCP relay slot reserved by [Handle::try_reserve].
 ///
 /// you can send the permit to another thread. start the relay on the runtime
-/// that issued it. use [Self::connect] and [Self::write_all] to keep the
-/// reservation through upstream setup, then pass both streams to [Self::relay].
+/// that issued it. use [Self::bind] to reserve through upstream setup,
+/// or [Self::relay] when both streams are connected.
 ///
 /// dropping an unused permit releases the slot. if you cancel a submitted
 /// operation, the slot stays reserved until the worker reaps its last completion.

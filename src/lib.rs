@@ -7,8 +7,8 @@
 //! # relay one TCP connection
 //!
 //! reserve a slot before connecting upstream to reject excess traffic early.
-//! [RelayPermit::connect] returns the permit with the new stream.
-//! [RelayPermit::relay] takes both streams and forwards each direction until
+//! [RelayPermit::bind] keeps the reservation with a [net::Session] during setup.
+//! [net::Session::relay] takes both streams and forwards each direction until
 //! EOF, so a client can close its write half and still receive the response.
 //!
 //! ```no_run
@@ -24,9 +24,9 @@
 //!     let permit = Handle::current()
 //!         .try_reserve()
 //!         .ok_or(io::ErrorKind::WouldBlock)?;
-//!     let (server, permit) =
-//!         timeout(Duration::from_secs(2), permit.connect(upstream)).await??;
-//!     let stats = permit.relay(client, server)?.await?;
+//!     let session = permit.bind(client)?;
+//!     let session = timeout(Duration::from_secs(2), session.connect(upstream)).await??;
+//!     let stats = session.relay()?.await?;
 //!     println!("sent {} bytes, received {} bytes", stats.progress.upload, stats.progress.download);
 //!     Ok::<_, io::Error>(())
 //! })??;

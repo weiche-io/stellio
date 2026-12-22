@@ -144,6 +144,10 @@ impl RelayPermit {
         Ok(local)
     }
 
+    pub(crate) fn check_owner(&self) -> Result<()> {
+        self.issuer().map(drop)
+    }
+
     fn admit(self, streams: [TcpStream; 2]) -> Result<Relay> {
         let local = self.issuer()?;
         let id = local.id();
