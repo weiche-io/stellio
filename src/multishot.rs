@@ -99,17 +99,7 @@ pub struct Multishot {
 
 impl Drop for Multishot {
     fn drop(&mut self) {
-        // a dropped pool or failed enter may still have kernel users of
-        // the payload. only a drained slot can skip synchronous cancellation.
-        for slot in 0..self.capacity {
-            if self.ring.state().slots[slot].live != 0
-                && buffers::quiesce(self.ring.fd(), slot).is_err()
-            {
-                // on cancellation failure no address in the mapping is safe to reuse.
-                std::mem::forget(self.buffers.take());
-                break;
-            }
-        }
+        let _ = self.quiesce(super::uring::retirement_deadline());
     }
 }
 
@@ -135,6 +125,21 @@ impl Multishot {
 }
 
 impl Backend for Multishot {
+    fn quiesce(&mut self, deadline: std::time::Instant) -> io::Result<()> {
+        // a dropped pool or failed enter may still have kernel users of
+        // the payload. only a drained slot can skip synchronous cancellation.
+        for slot in 0..std::mem::take(&mut self.capacity) {
+            if self.ring.state().slots[slot].live != 0
+                && let Err(error) = buffers::quiesce(self.ring.fd(), slot, deadline)
+            {
+                // on cancellation failure no address in the mapping is safe to reuse.
+                std::mem::forget(self.buffers.take());
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
         use std::os::fd::AsFd;
         self.ring.fd().as_fd()

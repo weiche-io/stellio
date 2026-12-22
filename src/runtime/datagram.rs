@@ -9,7 +9,7 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use io_uring::cqueue;
 
@@ -130,10 +130,10 @@ impl Streams {
         }
     }
 
-    pub fn quiesce(&self, fd: BorrowedFd<'_>) {
+    pub fn quiesce(&self, fd: BorrowedFd<'_>, deadline: Instant) {
         for (tag, entry) in self.live.iter() {
             if matches!(entry.state, State::Armed | State::Closing)
-                && uring::cancel(&fd, tag).is_err()
+                && uring::cancel(&fd, tag, deadline).is_err()
             {
                 // on a failed synchronous cancel the kernel may still write.
                 std::mem::forget(entry.buffers.clone());
@@ -143,7 +143,7 @@ impl Streams {
 }
 
 impl Worker {
-    pub(super) fn drain(&mut self) -> io::Result<()> {
+    pub(super) fn drain(&mut self, deadline: Instant) -> io::Result<()> {
         let mut pool = self.local.pool.borrow_mut();
         let mut waits = self.local.waits.borrow_mut();
         if pool.streams.armed == 0 && !waits.active() {
@@ -154,7 +154,6 @@ impl Worker {
         // DEFER_TASKRUN can leave the socket reference on the issuer's work
         // list after sync cancel. drive the ring without polling user futures.
         // a missing completion on a failed ring must not hang the destructor.
-        let deadline = Instant::now() + Duration::from_secs(1);
         while pool.streams.armed != 0 || waits.active() {
             // report a forced retirement to explicit shutdown callers.
             if Instant::now() >= deadline {

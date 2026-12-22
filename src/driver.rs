@@ -38,6 +38,10 @@ pub type Turn = (u64, Option<usize>);
 // run the slot until both directions and any cancellation have drained.
 pub trait Backend {
     fn fd(&self) -> BorrowedFd<'_>;
+    // splice has no kernel references to user payloads.
+    fn quiesce(&mut self, _deadline: std::time::Instant) -> io::Result<()> {
+        Ok(())
+    }
     fn admit(&mut self, id: usize, streams: &[TcpStream; 2]) -> io::Result<()>;
     fn progress(&mut self, id: usize) -> RelayProgress;
     fn turn(&mut self, control: &mut Control, starts: Starts<'_>) -> io::Result<Turn>;

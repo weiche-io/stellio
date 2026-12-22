@@ -78,7 +78,12 @@ impl Waits {
         }
     }
 
-    pub fn quiesce(&mut self, fd: BorrowedFd<'_>, events: &[Event]) {
+    pub fn quiesce(
+        &mut self,
+        fd: BorrowedFd<'_>,
+        events: &[Event],
+        deadline: std::time::Instant,
+    ) {
         // a fatal error or a panicking waker may have interrupted delivery of
         // the last batch. only entries still waiting for their CQE own an fd.
         for event in events {
@@ -93,7 +98,7 @@ impl Waits {
             if entry.submitted
                 && entry.result.is_none()
                 && entry.request.opcode() != 0
-                && uring::cancel(&fd, tag).is_err()
+                && uring::cancel(&fd, tag, deadline).is_err()
             {
                 // a failed issuer cannot prove the kernel released the payload.
                 std::mem::forget(std::mem::replace(&mut entry.request, Request::Poll(0)));

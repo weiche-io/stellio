@@ -116,9 +116,13 @@ impl Buffers {
 // a failed enter may leave the kernel holding payload addresses. cancel
 // each possible receive and send individually so sync cancellation waits
 // for a racing request. shutdown and cancel carry no payload.
-pub fn quiesce(fd: &impl AsRawFd, slot: usize) -> io::Result<()> {
+pub fn quiesce(
+    fd: &impl AsRawFd,
+    slot: usize,
+    deadline: std::time::Instant,
+) -> io::Result<()> {
     for addr in [0, 1, 4, 5] {
-        uring::cancel(fd, (slot as u64) << 4 | addr)?;
+        uring::cancel(fd, (slot as u64) << 4 | addr, deadline)?;
     }
     Ok(())
 }
@@ -185,7 +189,7 @@ mod tests {
         // the socket and both groups stay live until the terminal CQE.
         unsafe { ring.submission().push(&recv) }.unwrap();
         ring.submit()?;
-        quiesce(&ring, 0)?;
+        quiesce(&ring, 0, uring::retirement_deadline())?;
         ring.submit_and_wait(1)?;
         let cqe = ring.completion().next().unwrap();
         // cancellation of an idle receive cannot consume a buffer.

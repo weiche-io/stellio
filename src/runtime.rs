@@ -67,11 +67,19 @@ impl Drop for Worker {
 
 impl Worker {
     fn retire(&self) {
+        let _ = self.retire_until(super::uring::retirement_deadline());
+    }
+
+    fn retire_until(&self, deadline: Instant) -> io::Result<()> {
         let mut pool = self.local.pool.borrow_mut();
         if let Ok((fd, _)) = pool.udp() {
-            self.local.waits.borrow_mut().quiesce(fd, self.clock.control.events());
+            self.local.waits.borrow_mut().quiesce(
+                fd,
+                self.clock.control.events(),
+                deadline,
+            );
         }
-        pool.retire();
+        pool.retire(deadline)
     }
 }
 
@@ -258,8 +266,9 @@ impl Runtime {
     }
 
     /// stop accepting work and release the worker without polling user tasks.
-    /// drain socket requests for up to one second. a failed drain
-    /// retires the ring and returns the error. repeated clean shutdowns succeed.
+    /// share one second of kernel wait time across drain and forced cancellation.
+    /// a failed drain retires the ring and returns the error. repeated clean
+    /// shutdowns succeed.
     pub fn shutdown(&mut self) -> io::Result<()> {
         // a failed issuer must never re-enter its ring or become closed.
         let Some(mut worker) = self.worker.take() else {
@@ -273,7 +282,10 @@ impl Runtime {
             handle: &self.handle,
             outcome: RuntimeState::Failed,
         };
-        worker.drain()?;
+        let deadline = super::uring::retirement_deadline();
+        let drained = worker.drain(deadline);
+        let retired = worker.retire_until(deadline);
+        drained.and(retired)?;
         drop(worker);
         shutdown.outcome = RuntimeState::Closed;
         Ok(())

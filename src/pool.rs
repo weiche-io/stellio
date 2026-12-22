@@ -46,11 +46,14 @@ impl Pool {
         Ok((fd, &mut self.streams))
     }
 
-    pub fn retire(&mut self) {
+    pub fn retire(&mut self, deadline: std::time::Instant) -> io::Result<()> {
         if let Ok((fd, streams)) = self.udp() {
-            streams.quiesce(fd);
+            streams.quiesce(fd, deadline);
         }
-        self.backend = None;
+        match self.backend.take() {
+            Some(mut backend) => backend.quiesce(deadline),
+            None => Ok(()),
+        }
     }
 
     pub fn admit(&mut self, key: u64, streams: [TcpStream; 2]) -> io::Result<usize> {
@@ -110,6 +113,6 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.retire();
+        let _ = self.retire(super::uring::retirement_deadline());
     }
 }
