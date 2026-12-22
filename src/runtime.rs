@@ -75,7 +75,7 @@ impl Local {
         // least half the small task budget for ordinary FIFO progress.
         if deadline <= now {
             self.ready.prioritize(|| {
-                for _ in 0..4 {
+                for _ in 0..Budget::URGENT.tasks / 2 {
                     // a waker can drop another timer. release the borrow first.
                     let Some(waker) = self.timers.borrow_mut().pop_due(now) else {
                         break;
@@ -272,6 +272,25 @@ impl Runtime {
     }
 }
 
+// a duplex start is one admission regardless of how many SQEs or BPF
+// callbacks it takes. poll commands have their own fixed array bound.
+#[derive(Clone, Copy)]
+struct Budget {
+    tasks: usize,
+    starts: usize,
+    cqes: u32,
+    events: u32,
+}
+
+impl Budget {
+    const NORMAL: Self = Self { tasks: 64, starts: 16, cqes: 128, events: 16 };
+    const URGENT: Self = Self { tasks: 8, starts: 4, cqes: 24, events: 8 };
+
+    fn for_deadline(next: Option<Instant>) -> Self {
+        if notify::urgent(next) { Self::URGENT } else { Self::NORMAL }
+    }
+}
+
 impl Control {
     /// start a fresh event batch and build the shared submission stack.
     /// shutdown only submits UDP cancellations and leaves socket waits alone.
@@ -299,9 +318,10 @@ impl Worker {
         loop {
             // a self-waking task cannot monopolize the ring or defer timers.
             local.expire();
-            for polls in 0..64 {
+            for polls in 0..Budget::NORMAL.tasks {
                 // head back to the kernel sooner when a deadline is close.
-                if polls == 8 && notify::urgent(local.next_deadline()) {
+                if polls == Budget::URGENT.tasks && notify::urgent(local.next_deadline())
+                {
                     break;
                 }
                 let Some((key, queued, pending)) = local.ready.pop() else { break };
@@ -317,6 +337,7 @@ impl Worker {
             }
 
             let next = self.monitor.update(&local.handle, local.next_deadline());
+            let budget = Budget::for_deadline(next);
             let (active, more) = {
                 let mut pool = local.pool.borrow_mut();
                 let mut waits = local.waits.borrow_mut();
@@ -324,19 +345,20 @@ impl Worker {
                     self.clock.control.prepare(&mut pool.streams, Some(&mut waits));
                 let active =
                     udp || pool.available() < local.handle.capacity() || waits.active();
-                (active, more)
+                // unstarted relays cannot generate a CQE to wake a sleeping worker.
+                (active, more || pool.has_backlog(budget.starts))
             };
             let Some(turn) = local.ready.prepare(active, more) else {
                 continue;
             };
-            self.clock.arm(next, turn.nonblocking())?;
+            self.clock.arm(next, turn.nonblocking(), budget)?;
             let begin = Instant::now();
             self.monitor.begin(&mut self.clock.control.probe, begin);
-            let result = local.pool.borrow_mut().turn(&mut self.clock.control);
+            let result =
+                local.pool.borrow_mut().turn(&mut self.clock.control, budget.starts);
             drop(turn);
             let result = result?;
-            self.monitor
-                .finish(&mut self.clock.control.probe, begin, Instant::now());
+            self.monitor.finish(&self.clock.control.probe, begin, Instant::now());
             if let Some((id, report)) = result {
                 local.complete(id, report);
             }

@@ -148,10 +148,10 @@ int main(void)
 	assert(complete(0) && pool.completed == 2 && !job.error);
 	assert(pool.done[1] == 0 && job.done);
 
-	/* a worker can enter with no relays. arm the two control polls
-	 * once and yield at the step limit without consuming a relay. */
+	/* arming both interrupts and observing an empty CQ must leave the
+	 * entire completion quota available, even on a busy worker. */
 	pool = (struct scheduler) {
-		.goal = 1, .control = { .fd = { 42, 43 }, .budget = 3 },
+		.goal = 1, .control = { .fd = { 42, 43 }, .budget = 1, .mode = TURN_POLL },
 	};
 	struct iou_loop_params wait = {};
 	for (int i = 0; i < 2; i++) {
@@ -159,8 +159,11 @@ int main(void)
 		assert(wait.cq_wait_idx == ring.head && sq.opcode == IORING_OP_POLL_ADD);
 		assert(sq.fd == 42 + i && sq.user_data == CONTROL_TAG + i);
 	}
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
 	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
 	assert(!pool.completed && pool.control.armed == 3);
+	assert(!pool.control.probe.taken && pool.control.budget == 1);
+	pool.control.mode = TURN_WAIT;
 
 	/* a timer wake keeps the other poll armed and only rearms the timer. */
 	pool.control.budget = 8;
@@ -248,7 +251,12 @@ int main(void)
 	work.branches[1].done = 1;
 	job.pending = 1;
 	ring.head = ring.tail = 0xffffffff;
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
+		.user_data = POLL_CANCEL, .res = -ENOENT,
+	};
 	assert(tagged(CONTROL_TAG, POLLIN) == IOU_LOOP_STOP);
+	assert(pool.control.probe.taken == 1 && pool.control.received == 1);
+	pool.control.received = 0;
 	assert(pool.control.probe.left == 1 && !pool.control.probe.data);
 	pool.control.budget = 16;
 	pool.control.probe.prev = pool.control.probe.left;
@@ -259,11 +267,13 @@ int main(void)
 	job.polling = 1;
 	pool.control.probe.prev = 1;
 	pool.control.probe.taken = 0;
-	assert(!complete(POLLIN) && !job.polling);
-	assert(!pool.control.probe.data && pool.control.probe.taken == 1);
-	/* leave one positive read queued and consume a fresh write behind it */
+	/* the final poll must submit its continuation before yielding. leave
+	 * the following read queued and consume a fresh write behind it. */
 	pool.control.budget = 1;
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){ .res = POLLIN };
 	assert(complete(7) && pool.control.probe.left == 1);
+	assert(!job.polling && job.pending && sq.opcode == IORING_OP_SPLICE);
+	assert(!pool.control.probe.data && pool.control.probe.taken == 1);
 	pool.control.probe.prev = pool.control.probe.left;
 	pool.control.probe.taken = 0;
 	pool.control.budget = 8;
@@ -285,13 +295,14 @@ int main(void)
 	 * a CQE between them, then return even if neither socket is ready. */
 	pool = (struct scheduler){
 		.queued = 1, .goal = 1,
-		.control = { .armed = 3, .budget = 16, .mode = TURN_POLL },
+		.control = { .armed = 3, .budget = 1, .mode = TURN_POLL },
 	};
 	work = (struct batch){ .branches = { stream(), stream() } };
 	assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
 	assert(wait.cq_wait_idx == ring.head && pool.queued == 1);
 	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
 	assert(job.pending && peer->pending && !pool.queued && !pool.fatal);
+	assert(!pool.control.probe.taken);
 
 	/* an empty CQ still needs one pass through deferred task work.
 	 * a second empty observation must not spin through the entire budget. */

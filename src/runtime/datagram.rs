@@ -158,9 +158,11 @@ impl Worker {
                 return Err(io::ErrorKind::TimedOut.into());
             }
             let (_, more) = self.clock.control.prepare(&mut pool.streams, None);
-            self.clock.arm(Some(deadline), more)?;
+            let budget = super::Budget::for_deadline(Some(deadline));
+            self.clock.arm(Some(deadline), more, budget)?;
             let control = &mut self.clock.control;
-            pool.turn(control)?;
+            // shutdown must not start a relay still waiting in the admission FIFO.
+            pool.turn(control, 0)?;
             // ordinary polls retire with the worker. never wake tasks during drain.
             for &event in control.events() {
                 if event.tag & UDP_TAG != 0 {

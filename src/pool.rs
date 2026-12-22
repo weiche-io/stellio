@@ -1,4 +1,5 @@
 //! one issuer owns the ring and descriptors until the last completion.
+use std::collections::{VecDeque, vec_deque};
 use std::io;
 use std::net::{Shutdown, TcpStream};
 
@@ -26,6 +27,10 @@ pub enum Driver {
     Multishot,
 }
 
+// the pool owns admission order. each driver receives only this turn's
+// FIFO prefix and must start both directions before servicing completions.
+pub type Starts<'a> = vec_deque::Drain<'a, u32>;
+
 enum Backend {
     Splice(Box<dyn Scheduler>, u32),
     Multishot(Multishot),
@@ -44,6 +49,7 @@ pub struct Pool {
     pub streams: Streams,
     slots: Vec<Option<Pending>>,
     free: Vec<usize>,
+    starts: VecDeque<u32>,
     enters: u64,
     pub driver: Driver,
 }
@@ -64,6 +70,7 @@ impl Pool {
             streams: Streams::default(),
             slots: (0..capacity).map(|_| None).collect(),
             free: (0..capacity).rev().collect(),
+            starts: VecDeque::new(),
             enters: 0,
             driver,
         })
@@ -110,6 +117,7 @@ impl Pool {
             }
         };
         self.free.pop();
+        self.starts.push_back(id as u32);
         self.slots[id] = Some(Pending {
             key,
             streams: [client, upstream],
@@ -142,18 +150,28 @@ impl Pool {
         }
     }
 
+    pub fn has_backlog(&self, limit: usize) -> bool {
+        self.starts.len() > limit
+    }
+
     pub fn turn(
         &mut self,
         control: &mut Control,
+        limit: usize,
     ) -> io::Result<Option<(u64, io::Result<RelayStats>)>> {
-        let (enters, completed) = match self.backend()? {
-            Backend::Splice(driver, _) => driver.turn(control)?,
-            Backend::Multishot(driver) => driver.turn(control)?,
+        let starts = self.starts.drain(..limit.min(self.starts.len()));
+        let backend = self
+            .backend
+            .as_mut()
+            .ok_or_else(|| io::Error::other("ring retired"))?;
+        let (enters, completed) = match backend {
+            Backend::Splice(driver, _) => driver.turn(control, starts)?,
+            Backend::Multishot(driver) => driver.turn(control, starts)?,
         };
         self.enters += enters;
         // control wakes and budget exits do not release a relay.
         let Some(id) = completed else { return Ok(None) };
-        let report = match self.backend()? {
+        let report = match backend {
             Backend::Splice(driver, _) => driver.report(id),
             Backend::Multishot(driver) => driver.report(id)?,
         };

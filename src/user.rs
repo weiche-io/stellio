@@ -11,7 +11,6 @@ use super::{CONTROL_TAG, Control, Event, MAX_RELAYS, POLL_CANCEL, Scheduler, UDP
 pub struct User {
     ring: IoUring,
     slots: Vec<Batch>,
-    ready: Vec<usize>,
     done: Option<usize>,
     // the CQ iterator consumes on read. preserve the first non-batch CQE.
     deferred: Option<cqueue::Entry>,
@@ -29,7 +28,6 @@ impl User {
         Ok(Self {
             ring,
             slots: vec![Batch::default(); MAX_RELAYS],
-            ready: Vec::new(),
             done: None,
             deferred: None,
         })
@@ -146,10 +144,13 @@ impl Scheduler for User {
 
     fn schedule(&mut self, id: usize, batch: Batch) {
         self.slots[id] = batch;
-        self.ready.push(id);
     }
 
-    fn turn(&mut self, control: &mut Control) -> io::Result<(u64, Option<usize>)> {
+    fn turn(
+        &mut self,
+        control: &mut Control,
+        starts: super::pool::Starts<'_>,
+    ) -> io::Result<(u64, Option<usize>)> {
         for (i, &fd) in control.fd.iter().enumerate() {
             // polls are one-shot. a live one still references this descriptor.
             if control.armed & (1 << i) == 0 {
@@ -175,6 +176,9 @@ impl Scheduler for User {
             };
             Self::queue(&mut self.ring, op, tag)?;
         }
+        for id in starts {
+            self.advance(id as usize)?;
+        }
         let enters = self.drive(control)?;
         control.probe.left =
             self.ring.completion().len() as u32 + u32::from(self.deferred.is_some());
@@ -189,17 +193,9 @@ impl Scheduler for User {
 impl User {
     fn drive(&mut self, control: &mut Control) -> io::Result<u64> {
         let mut enters = 0;
-        while let Some(id) = self.ready.pop() {
-            self.advance(id)?;
-        }
-        while self.done.is_none() {
-            // return to local tasks even under continuous completions.
-            if control.budget != 0 {
-                control.budget -= 1;
-                if control.budget == 0 {
-                    break;
-                }
-            }
+        // charge a CQE only when we actually consume it. deferred entries,
+        // submissions and empty CQ observations do not spend this quota.
+        while self.done.is_none() && control.probe.taken < control.budget {
             let next = self.deferred.take().or_else(|| self.ring.completion().next());
             if let Some(cqe) = next {
                 if cqe.user_data() >= POLL_CANCEL {
@@ -235,7 +231,7 @@ impl User {
                 let lane = cqe.user_data() & 3;
                 let batch = &mut self.slots[id];
                 let mut payload = false;
-                let before = control.budget != 0 && batch.blocked();
+                let before = batch.blocked();
                 if lane == CANCEL {
                     batch.cancel = 2;
                 } else {
@@ -251,12 +247,10 @@ impl User {
                         branch.complete(cqe.result());
                     }
                 }
-                if control.budget != 0 {
-                    control.probe.consume(payload);
-                    control.probe.stalled = control.probe.stalled
-                        + u32::from(batch.blocked())
-                        - u32::from(before);
-                }
+                control.probe.consume(payload);
+                control.probe.stalled = control.probe.stalled
+                    + u32::from(batch.blocked())
+                    - u32::from(before);
                 self.advance(id)?;
                 continue;
             }
@@ -292,6 +286,7 @@ mod tests {
     #[test]
     fn return_polls_before_the_following_interrupt() -> io::Result<()> {
         let mut user = User::new()?;
+        let mut starts = std::collections::VecDeque::new();
         let socket = std::net::UdpSocket::bind("[::1]:0")?;
         // preload a deterministic CQ prefix. a writable socket completes
         // immediately, including the stand-in for the timer poll.
@@ -307,7 +302,7 @@ mod tests {
             mode: 1,
             ..Control::default()
         };
-        user.turn(&mut control)?;
+        user.turn(&mut control, starts.drain(..))?;
         // the interrupt belongs to the next turn even though the CQ
         // iterator had to read it. readiness bits never count as payload.
         assert_eq!(control.events().len(), 2);
@@ -318,7 +313,7 @@ mod tests {
 
         control.received = 0;
         control.probe.roll();
-        user.turn(&mut control)?;
+        user.turn(&mut control, starts.drain(..))?;
         // no additional submission or wake is needed to disarm the timer.
         assert_eq!((control.armed, control.probe.left), (1, 0));
         assert_eq!((control.probe.taken, control.probe.data), (1, 0));

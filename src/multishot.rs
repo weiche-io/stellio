@@ -152,7 +152,6 @@ impl Multishot {
                 ..Lane::default()
             };
         }
-        state.push(slot);
     }
 
     pub fn progress(&mut self, id: usize) -> super::RelayProgress {
@@ -185,8 +184,9 @@ impl Multishot {
     pub fn turn(
         &mut self,
         control: &mut super::Control,
+        starts: super::pool::Starts<'_>,
     ) -> io::Result<(u64, Option<usize>)> {
-        self.ring.turn(control)
+        self.ring.turn(control, starts)
     }
 
     pub fn report(&mut self, slot: usize) -> io::Result<io::Result<RelayStats>> {

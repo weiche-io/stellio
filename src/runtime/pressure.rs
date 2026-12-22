@@ -79,7 +79,7 @@ impl Monitor {
 
     /// time from the last confirmed observation until the next turn starts
     /// is a lower bound. never include time spent sleeping in the current turn.
-    pub fn finish(&mut self, probe: &mut Probe, begin: Instant, end: Instant) {
+    pub fn finish(&mut self, probe: &Probe, begin: Instant, end: Instant) {
         let age =
             |at: Option<Instant>| at.map_or(0, |t| begin.duration_since(t).as_nanos());
         let floor = u128::from(probe.carried - probe.twice) * age(self.prev)
@@ -92,7 +92,6 @@ impl Monitor {
         s.stalled = probe.stalled as usize;
         s.observe(end);
         self.older = self.prev.replace(end);
-        probe.roll();
     }
 
     pub fn publish(&mut self, handle: &Handle, now: Instant) {
@@ -132,19 +131,21 @@ mod tests {
         let mut p = Probe { left: 4, ..Probe::default() };
         let at = Instant::now();
         let ms = |n| at + Duration::from_millis(n);
-        m.finish(&mut p, at, at);
+        m.finish(&p, at, at);
+        p.roll();
         // the first control event consumes a position without counting as data.
         p.consume(false);
         p.consume(true);
         p.left = 3;
-        m.finish(&mut p, ms(5), ms(6));
+        m.finish(&p, ms(5), ms(6));
+        p.roll();
         assert_eq!((p.prev, p.older), (3, 2));
 
         // one old payload, a control, a newer payload and a fresh one.
         for data in [true, false, true, true] {
             p.consume(data);
         }
-        m.finish(&mut p, ms(9), ms(90));
+        m.finish(&p, ms(9), ms(90));
         let s = m.sample;
         assert_eq!((s.data, s.carried, s.twice), (4, 3, 1));
         // 5 + 9 + 3 ms. time sleeping in the current turn is excluded.
@@ -157,14 +158,15 @@ mod tests {
         let mut p = Probe { left: 2, stalled: 1, ..Probe::default() };
         let now = Instant::now();
         let old = now - STALE - REFRESH;
-        m.finish(&mut p, old, old);
+        m.finish(&p, old, old);
+        p.roll();
         m.sample.ready = 8;
         m.sample.delay_us = 500;
         m.begin(&mut p, now);
         assert_eq!((p.prev, p.older, p.stalled), (0, 0, 1));
         p.consume(true);
         p.left = 1;
-        m.finish(&mut p, now, now);
+        m.finish(&p, now, now);
         // a dormant issuer must not make old wake peaks look recent.
         assert_eq!((m.sample.ready, m.sample.delay_us), (0, 0));
         m.reset(&mut p);

@@ -11,7 +11,7 @@ use std::sync::{Arc, Weak, mpsc};
 use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use super::{super::Control, CURRENT};
+use super::{super::Control, Budget, CURRENT};
 
 fn own(fd: i32) -> io::Result<OwnedFd> {
     // successful eventfd and timerfd calls each transfer a fresh descriptor.
@@ -238,6 +238,7 @@ impl Clock {
         &mut self,
         deadline: Option<Instant>,
         nonblocking: bool,
+        budget: Budget,
     ) -> io::Result<()> {
         // reset the mode on every enter, even when the deadline is unchanged.
         self.control.mode = u32::from(nonblocking);
@@ -265,13 +266,10 @@ impl Clock {
             }
             self.next = deadline;
         }
-        // near deadlines must not wait behind a full batch of multishot
-        // receives. this bounds step count, never the duration of one step.
-        let urgent = urgent(deadline);
-        self.control.budget = if urgent { 24 } else { 128 };
-        // near a deadline, hand a burst back before filling the entire batch.
-        let capacity = self.control.events.len() as u32;
-        self.control.limit = if urgent { capacity / 2 } else { capacity };
+        // start accounting on every turn, including shutdown without a monitor.
+        self.control.probe.roll();
+        self.control.budget = budget.cqes;
+        self.control.limit = budget.events;
         Ok(())
     }
 
@@ -394,9 +392,10 @@ mod tests {
         let mut clock = Clock::new(&ready)?;
         // an urgent deadline shortens both budgets, without permanently
         // reducing delivery capacity after the timer is disarmed.
-        clock.arm(Some(Instant::now()), true)?;
+        let due = Some(Instant::now());
+        clock.arm(due, true, Budget::for_deadline(due))?;
         assert_eq!((clock.control.budget, clock.control.limit), (24, 8));
-        clock.arm(None, true)?;
+        clock.arm(None, true, Budget::for_deadline(None))?;
         assert_eq!((clock.control.budget, clock.control.limit), (128, 16));
         Ok(())
     }
@@ -412,7 +411,7 @@ mod tests {
                 ready.schedule(1, None);
             }
             let turn = ready.prepare(true, backlog).unwrap();
-            clock.arm(None, turn.nonblocking())?;
+            clock.arm(None, turn.nonblocking(), Budget::NORMAL)?;
             assert_eq!(clock.control.mode, 1);
             assert_eq!(ready.remote.state.load(Acquire), RUNNING);
             // an artificial interrupt would leave the counter readable.
@@ -422,7 +421,7 @@ mod tests {
         ready.pop().unwrap();
         // an unchanged deadline must not carry polling into the idle turn.
         let turn = ready.prepare(true, false).unwrap();
-        clock.arm(None, turn.nonblocking())?;
+        clock.arm(None, turn.nonblocking(), Budget::NORMAL)?;
         assert_eq!(clock.control.mode, 0);
         assert_eq!(ready.remote.state.load(Acquire), SLEEPING);
         Ok(())

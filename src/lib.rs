@@ -183,7 +183,11 @@ impl Probe {
 // both its branches and any outstanding cancellation have been reaped.
 trait Scheduler {
     fn fd(&self) -> std::os::fd::BorrowedFd<'_>;
-    fn turn(&mut self, control: &mut Control) -> io::Result<(u64, Option<usize>)>;
+    fn turn(
+        &mut self,
+        control: &mut Control,
+        starts: pool::Starts<'_>,
+    ) -> io::Result<(u64, Option<usize>)>;
     fn schedule(&mut self, id: usize, batch: Batch);
     fn progress(&mut self, id: usize) -> RelayProgress;
     fn report(&mut self, id: usize) -> io::Result<RelayStats>;

@@ -72,13 +72,6 @@ pub struct State<T, Extra = ()> {
     pub extra: Extra,
 }
 
-impl<T, Extra> State<T, Extra> {
-    pub fn push(&mut self, id: usize) {
-        self.start[self.queued as usize] = id as u32;
-        self.queued += 1;
-    }
-}
-
 pub struct Ring<T> {
     fd: OwnedFd,
     _object: Object,
@@ -187,8 +180,14 @@ impl<T, Extra> Ring<State<T, Extra>> {
     pub fn turn(
         &mut self,
         control: &mut super::Control,
+        starts: super::pool::Starts<'_>,
     ) -> io::Result<(u64, Option<usize>)> {
         let state = self.state();
+        // the kernel pops from the end. all seeds run before CQ processing.
+        state.queued = starts.len() as u32;
+        for (dst, id) in state.start.iter_mut().zip(starts.rev()) {
+            *dst = id;
+        }
         state.control = *control;
         state.goal = 1;
         let enters = self.enter()?;
@@ -228,16 +227,18 @@ impl Scheduler for Bpf {
     }
 
     fn schedule(&mut self, id: usize, batch: Batch) {
-        let state = self.0.state();
-        state.slots[id] = batch;
-        state.push(id);
+        self.0.state().slots[id] = batch;
     }
 
     fn report(&mut self, id: usize) -> io::Result<super::RelayStats> {
         self.0.state().slots[id].report()
     }
 
-    fn turn(&mut self, control: &mut super::Control) -> io::Result<(u64, Option<usize>)> {
-        self.0.turn(control)
+    fn turn(
+        &mut self,
+        control: &mut super::Control,
+        starts: super::pool::Starts<'_>,
+    ) -> io::Result<(u64, Option<usize>)> {
+        self.0.turn(control, starts)
     }
 }

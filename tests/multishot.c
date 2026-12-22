@@ -190,10 +190,17 @@ int main(void)
 	 * the first position and only the following RX carries payload. */
 	start();
 	pool.control = (struct control){ .armed = 3, .budget = 1 };
+	/* one cancellation consumes the whole quota, leaving both CQEs
+	 * behind it for the next turn even though the event batch has room. */
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
+		.user_data = POLL_CANCEL, .res = -ENOENT,
+	};
 	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
 		.user_data = POLL_CANCEL + 1, .res = POLLIN,
 	};
 	assert(post(RX, 6, MORE | BID(0)) && pool.control.probe.left == 2);
+	assert(pool.control.probe.taken == 1 && pool.control.received == 1);
+	pool.control.received = 0;
 	pool.control.probe.prev = pool.control.probe.left;
 	pool.control.probe.taken = 0;
 	pool.control.budget = 8;
@@ -208,7 +215,12 @@ int main(void)
 	pool.control.received = 0;
 	pool.control.probe.prev = pool.control.probe.left;
 	pool.control.probe.taken = 0;
-	assert(!tick() && pool.control.probe.data == 1 && pool.control.probe.carried == 1);
+	/* reaching the quota still submits the send, even on an empty CQ. */
+	pool.control.budget = 1;
+	assert(tick() && pool.control.probe.data == 1 && pool.control.probe.carried == 1);
+	assert(submitted == 1 && sq[0].opcode == IORING_OP_SEND);
+	pool.control.probe.taken = pool.control.probe.prev = 0;
+	pool.control.budget = 8;
 	assert(!post(TX, 6, 0) && pool.control.probe.data == 2 && pool.control.probe.carried == 1);
 	/* a terminal receive without payload must not inflate the data count */
 	assert(!post(RX, 0, 0) && pool.control.probe.data == 2);

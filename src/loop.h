@@ -77,6 +77,13 @@ static __always_inline void consumed(struct control *c, int payload)
 	}
 }
 
+/* the issuer bounds commands and admissions separately. every CQE,
+ * including interrupts and cancellations, occupies one FIFO position. */
+static __always_inline int exhausted(struct control *c)
+{
+	return c->budget && c->probe.taken >= c->budget;
+}
+
 /* keep the map store separate from the loop parameter store. clang
  * merging the two exits creates incompatible verifier pointer types. */
 static __noinline int stopped(struct control *c, __u32 *head, __u32 *tail)
@@ -91,6 +98,9 @@ static __noinline int stopped(struct control *c, __u32 *head, __u32 *tail)
 static __always_inline int next_step(struct control *c, __u32 *head, __u32 *tail,
 				    struct iou_loop_params *wait, __u32 queued)
 {
+	/* yield after submitting the last CQE's continuation, before parking */
+	if (exhausted(c))
+		return stopped(c, head, tail);
 	if (c->mode == TURN_POLL)
 		c->mode = TURN_DRAIN;
 	else if (c->mode == TURN_DRAIN && !queued && *head == *tail)
@@ -108,8 +118,6 @@ static __always_inline int control_step(struct control *c, struct iou_ctx *ring,
 {
 	if (!c->budget)
 		return -1;
-	if (!--c->budget)
-		return IOU_LOOP_STOP;
 
 	/* never submit a poll twice across an interrupted enter */
 	if (c->armed != 3) {
@@ -187,7 +195,7 @@ static __always_inline int control_step(struct control *c, struct iou_ctx *ring,
 		++*head;
 		consumed(c, (event->user_data & UDP_TAG) && event->res > 0);
 		wait->cq_wait_idx = *head;
-		if (n + 1 == POLL_BATCH || n + 1 == c->limit)
+		if (n + 1 == POLL_BATCH || n + 1 == c->limit || exhausted(c))
 			return IOU_LOOP_STOP;
 		return IOU_LOOP_CONTINUE;
 	}
