@@ -246,10 +246,6 @@ impl Handle {
         self.0.state.store(state as u8, Release);
     }
 
-    pub(super) fn capacity(&self) -> usize {
-        self.0.capacity
-    }
-
     pub(super) fn publish(&self, sample: Sample) {
         *self.0.sample.lock().unwrap() = sample;
     }

@@ -245,6 +245,12 @@ fn starts_and_polls_have_independent_quotas() -> io::Result<()> {
         let mut pool = worker.local.pool.borrow_mut();
         let first = pool.admit(1, [down, up])?;
         let last = pool.admit(2, [down2, up2])?;
+        // the fixed ring is full even before its first turn. a rejected
+        // start must not change the queue or overwrite either active slot.
+        let (a, b) = pair()?;
+        let error = pool.admit(3, [a, b]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(pool.running(), 2);
         let budget = Budget { starts: 1, cqes: 2, ..Budget::NORMAL };
         worker.clock.arm(None, true, budget)?;
         let control = &mut worker.clock.control;

@@ -338,8 +338,7 @@ impl Worker {
                 let mut waits = local.waits.borrow_mut();
                 let (udp, more) =
                     self.clock.control.prepare(&mut pool.streams, Some(&mut waits));
-                let active =
-                    udp || pool.available() < local.handle.capacity() || waits.active();
+                let active = udp || pool.running() != 0 || waits.active();
                 // unstarted relays cannot generate a CQE to wake a sleeping worker.
                 (active, more || pool.has_backlog(budget.starts))
             };

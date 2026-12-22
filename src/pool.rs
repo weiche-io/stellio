@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{Shutdown, TcpStream};
 
+use slab::Slab;
+
 use super::runtime::datagram::Streams;
 use super::{Control, RelayProgress, RelayStats, driver::Backend};
 
@@ -21,8 +23,8 @@ pub struct Pool {
     // retire the ring before releasing descriptors on early exit.
     backend: Option<Box<dyn Backend>>,
     pub streams: Streams,
-    slots: Vec<Option<Pending>>,
-    free: Vec<usize>,
+    slots: Slab<Pending>,
+    capacity: usize,
     starts: VecDeque<u32>,
     enters: u64,
 }
@@ -32,8 +34,8 @@ impl Pool {
         Self {
             backend: Some(backend),
             streams: Streams::default(),
-            slots: (0..capacity).map(|_| None).collect(),
-            free: (0..capacity).rev().collect(),
+            slots: Slab::with_capacity(capacity),
+            capacity,
             starts: VecDeque::new(),
             enters: 0,
         }
@@ -52,17 +54,20 @@ impl Pool {
     }
 
     pub fn admit(&mut self, key: u64, streams: [TcpStream; 2]) -> io::Result<usize> {
-        // do not change socket flags or touch a live buffer group on overflow.
-        let id = *self.free.last().ok_or(io::ErrorKind::WouldBlock)?;
+        let slot = self.slots.vacant_entry();
+        let id = slot.key();
+        // the slab can grow, but the ring's slot table is fixed at startup.
+        if id >= self.capacity {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
         self.backend.as_mut().ok_or_else(retired)?.admit(id, &streams)?;
-        self.free.pop();
+        slot.insert(Pending { key, streams, before: self.enters });
         self.starts.push_back(id as u32);
-        self.slots[id] = Some(Pending { key, streams, before: self.enters });
         Ok(id)
     }
 
-    pub fn available(&self) -> usize {
-        self.free.len()
+    pub fn running(&self) -> usize {
+        self.slots.len()
     }
 
     pub fn progress(&mut self, id: usize) -> io::Result<RelayProgress> {
@@ -71,7 +76,7 @@ impl Pool {
 
     pub fn cancel(&self, slot: usize, key: u64) {
         // a completed relay can leave its slot free or already reused.
-        let Some(pending) = &self.slots[slot] else { return };
+        let Some(pending) = self.slots.get(slot) else { return };
         if pending.key != key {
             return;
         }
@@ -97,8 +102,7 @@ impl Pool {
         // control wakes and budget exits do not release a relay.
         let Some(id) = completed else { return Ok(None) };
         let report = backend.report(id)?;
-        let pending = self.slots[id].take().unwrap();
-        self.free.push(id);
+        let pending = self.slots.remove(id);
         let enters = self.enters - pending.before;
         Ok(Some((pending.key, report.map(|r| RelayStats { enters, ..r }))))
     }

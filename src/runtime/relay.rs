@@ -120,7 +120,7 @@ impl RelayPermit {
         let slot = ring.admit(id, streams)?;
         let admission = Admission {
             driver: local.handle.driver(),
-            concurrency: local.handle.capacity() - ring.available(),
+            concurrency: ring.running(),
         };
         local.handle.start();
         // the issuer polls the request before it can drive the ring again.
