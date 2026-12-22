@@ -1,6 +1,4 @@
 //! only the signal crosses threads. every future stays local and has an owner.
-mod group;
-pub use group::{TaskGroup, TaskSpawner};
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
@@ -12,7 +10,7 @@ use std::task::{Context, Poll};
 use futures_channel::oneshot;
 use slab::Slab;
 
-use super::{Local, current, notify::Registration};
+use super::{current, notify::Registration};
 
 /// the worker dropped a [Task] before it produced a result.
 ///
@@ -72,7 +70,7 @@ impl Drop for Retire<'_> {
 /// the result of a local future scheduled by [spawn].
 ///
 /// await the task to get its output or a [JoinError]. dropping a pending task
-/// requests cancellation. use [TaskGroup] for children without individual results.
+/// requests cancellation. keep the handle for as long as the work is needed.
 #[must_use = "dropping the task requests cancellation"]
 pub struct Task<T> {
     receiver: oneshot::Receiver<T>,
@@ -83,7 +81,10 @@ impl<T> Task<T> {
     /// request cancellation on the worker. await the task to wait for the
     /// future to be dropped. an already completed task keeps its result.
     pub fn abort(&self) {
-        abort(&self.runnable);
+        if let Some(task) = self.runnable.upgrade() {
+            task.cancelled.set(true);
+            task.registration.waker.wake_by_ref();
+        }
     }
 }
 
@@ -117,18 +118,6 @@ pub fn spawn<T: 'static>(future: impl Future<Output = T> + 'static) -> Task<T> {
     let future = Box::pin(async move {
         let _ = sender.send(future.await);
     });
-    Task { receiver, runnable: schedule(&local, future) }
-}
-
-fn abort(runnable: &Weak<Runnable>) {
-    if let Some(task) = runnable.upgrade() {
-        task.cancelled.set(true);
-        task.registration.waker.wake_by_ref();
-    }
-}
-
-// group children report retirement directly and need no result channel.
-fn schedule(local: &Local, future: Pin<Box<dyn Future<Output = ()>>>) -> Weak<Runnable> {
     let mut tasks = local.tasks.0.borrow_mut();
     let entry = tasks.vacant_entry();
     let registration = local.ready.schedule(local.id(), Some(entry.key()));
@@ -137,7 +126,7 @@ fn schedule(local: &Local, future: Pin<Box<dyn Future<Output = ()>>>) -> Weak<Ru
         cancelled: Cell::new(false),
         registration,
     }));
-    Rc::downgrade(runnable)
+    Task { receiver, runnable: Rc::downgrade(runnable) }
 }
 
 /// give other runnable tasks a turn before resuming this one.
