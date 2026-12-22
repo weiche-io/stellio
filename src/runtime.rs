@@ -27,7 +27,7 @@ use std::time::Instant;
 use self::notify::{Clock, Ready};
 use self::relay::Completion;
 use self::task::Tasks;
-use super::{Driver, MAX_RELAYS, pool::Pool};
+use super::{Driver, MAX_RELAYS, UDP_TAG, pool::Pool};
 
 thread_local! {
     static CURRENT: RefCell<Weak<Local>> = const { RefCell::new(Weak::new()) };
@@ -320,15 +320,17 @@ impl Worker {
             if let Some((id, report)) = result {
                 local.complete(id, report);
             }
-            for &packet in
-                &self.clock.control.packets[..self.clock.control.received as usize]
-            {
-                local.receive(packet)?;
-            }
-            let (wake, retired) = local.waits.borrow_mut().finish(&self.clock.control)?;
-            drop(retired);
-            if let Some(waker) = wake {
-                waker.wake();
+            for &event in self.clock.control.events() {
+                if event.tag & UDP_TAG != 0 {
+                    local.receive(event)?;
+                } else {
+                    // release the table borrow before running guards or wakers.
+                    let (wake, retired) = local.waits.borrow_mut().finish(event)?;
+                    drop(retired);
+                    if let Some(waker) = wake {
+                        waker.wake();
+                    }
+                }
             }
             self.clock.consume()?;
         }

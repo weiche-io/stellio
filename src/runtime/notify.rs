@@ -267,7 +267,11 @@ impl Clock {
         }
         // near deadlines must not wait behind a full batch of multishot
         // receives. this bounds step count, never the duration of one step.
-        self.control.budget = if urgent(deadline) { 24 } else { 128 };
+        let urgent = urgent(deadline);
+        self.control.budget = if urgent { 24 } else { 128 };
+        // near a deadline, hand a burst back before filling the entire batch.
+        let capacity = self.control.events.len() as u32;
+        self.control.limit = if urgent { capacity / 2 } else { capacity };
         Ok(())
     }
 

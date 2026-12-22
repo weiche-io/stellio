@@ -197,7 +197,15 @@ int main(void)
 	pool.control.probe.prev = pool.control.probe.left;
 	pool.control.probe.taken = 0;
 	pool.control.budget = 8;
+	/* a buffered poll must request an immediate callback, return ahead
+	 * of the following RX, and never count POLLIN as payload. */
+	struct iou_loop_params poll_wait = {};
+	assert(____step(NULL, NULL, &poll_wait) == IOU_LOOP_CONTINUE);
+	assert(poll_wait.cq_wait_idx == ring.head && pool.control.received == 1);
+	assert(pool.control.events[0].tag == POLL_CANCEL + 1);
+	assert(pool.control.events[0].result == POLLIN);
 	assert(tick() && pool.control.probe.left == 1 && !pool.control.probe.data);
+	pool.control.received = 0;
 	pool.control.probe.prev = pool.control.probe.left;
 	pool.control.probe.taken = 0;
 	assert(!tick() && pool.control.probe.data == 1 && pool.control.probe.carried == 1);

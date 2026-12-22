@@ -37,7 +37,7 @@ struct interest {
 	__u64 msg;
 };
 
-struct packet {
+struct event {
 	__u64 tag;
 	__s32 result;
 	__u32 flags;
@@ -55,10 +55,10 @@ struct control {
 	__u32 armed, budget;
 	struct interest polls[POLL_BATCH];
 	__u32 count;
-	__s32 result;
-	__u64 completed;
+	__u32 limit;
+	__u64 reserved;
 	struct probe probe;
-	struct packet packets[POLL_BATCH];
+	struct event events[POLL_BATCH];
 	__u32 received, mode;
 };
 
@@ -170,34 +170,29 @@ static __always_inline int control_step(struct control *c, struct iou_ctx *ring,
 		wait->cq_wait_idx = *head;
 		return IOU_LOOP_CONTINUE;
 	}
-	/* collect adjacent recvmsg CQEs, including terminal errors. never
-	 * wait for another packet to fill a partial batch. */
-	if (event && (event->user_data & UDP_TAG)) {
+	/* collect UDP, readiness and poll cancellation CQEs in order. never
+	 * wait for another event to fill a partial batch. */
+	if (event && event->user_data >= POLL_CANCEL) {
 		__u32 n = c->received;
 
 		/* the writable count must not index outside the control map */
 		if (n >= POLL_BATCH)
 			return -EOVERFLOW;
-		c->packets[n] = (struct packet) {
+		c->events[n] = (struct event) {
 			.tag = event->user_data,
 			.result = event->res,
 			.flags = event->flags,
 		};
 		c->received = n + 1;
 		++*head;
-		consumed(c, event->res > 0);
+		consumed(c, (event->user_data & UDP_TAG) && event->res > 0);
 		wait->cq_wait_idx = *head;
-		return n + 1 == POLL_BATCH ? IOU_LOOP_STOP : IOU_LOOP_CONTINUE;
+		if (n + 1 == POLL_BATCH || n + 1 == c->limit)
+			return IOU_LOOP_STOP;
+		return IOU_LOOP_CONTINUE;
 	}
 	if (c->received)
 		return IOU_LOOP_STOP;
-	if (event && event->user_data >= POLL_CANCEL) {
-		c->completed = event->user_data;
-		c->result = event->res;
-		++*head;
-		consumed(c, 0);
-		return IOU_LOOP_STOP;
-	}
 	if (event && (event->user_data == CONTROL_TAG ||
 		      event->user_data == CONTROL_TAG + 1)) {
 		if (event->res < 0)

@@ -113,7 +113,7 @@ struct Interest {
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
-struct Packet {
+struct Event {
     tag: u64,
     result: i32,
     flags: u32,
@@ -127,13 +127,20 @@ struct Control {
     budget: u32,
     polls: [Interest; 16],
     count: u32,
-    result: i32,
-    completed: u64,
+    // reuse the single poll result word without moving the shared probe.
+    limit: u32,
+    _reserved: u64,
     probe: Probe,
-    packets: [Packet; 16],
+    events: [Event; 16],
     received: u32,
     // the BPF loop can advance a nonblocking turn from poll to drain.
     mode: u32,
+}
+
+impl Control {
+    fn events(&self) -> &[Event] {
+        &self.events[..self.received as usize]
+    }
 }
 
 // keep the layout in sync with struct probe in loop.h.

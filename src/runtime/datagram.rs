@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use io_uring::cqueue;
 
 use self::buffers::Buffers;
-use super::super::{Control, Interest, Packet, UDP_TAG, uring};
+use super::super::{Control, Event, Interest, UDP_TAG, uring};
 use super::{Local, Worker, current};
 
 #[derive(PartialEq)]
@@ -71,7 +71,7 @@ impl Streams {
         (self.armed != 0, !self.pending.is_empty())
     }
 
-    fn completion(&mut self, cqe: Packet) -> io::Result<(&mut Entry, bool)> {
+    fn completion(&mut self, cqe: Event) -> io::Result<(&mut Entry, bool)> {
         // only the original recvmsg's terminal CQE retires an armed request.
         let entry = self
             .live
@@ -88,7 +88,7 @@ impl Streams {
     fn finish(
         &mut self,
         fd: BorrowedFd<'_>,
-        cqe: Packet,
+        cqe: Event,
     ) -> io::Result<(Option<Waker>, Option<Entry>)> {
         let (entry, closing) = self.completion(cqe)?;
         if closing {
@@ -163,9 +163,11 @@ impl Worker {
             self.clock.arm(Some(deadline), more)?;
             let control = &mut self.clock.control;
             pool.turn(control)?;
-            // keep guards and buffers owned by the pool until the borrow ends.
-            for &packet in &control.packets[..control.received as usize] {
-                pool.streams.completion(packet)?;
+            // ordinary polls retire with the worker. never wake tasks during drain.
+            for &event in control.events() {
+                if event.tag & UDP_TAG != 0 {
+                    pool.streams.completion(event)?;
+                }
             }
             self.clock.consume()?;
         }
@@ -174,7 +176,7 @@ impl Worker {
 }
 
 impl Local {
-    pub fn receive(&self, packet: Packet) -> io::Result<()> {
+    pub fn receive(&self, packet: Event) -> io::Result<()> {
         let (wake, retired) = {
             let mut pool = self.pool.borrow_mut();
             let (fd, streams) = pool.udp()?;

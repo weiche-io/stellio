@@ -3,16 +3,18 @@
 use std::io;
 
 use io_uring::opcode::{AsyncCancel, PollAdd, RecvMsgMulti, Shutdown, Splice};
-use io_uring::{IoUring, squeue::Entry, types::Fd};
+use io_uring::{IoUring, cqueue, squeue::Entry, types::Fd};
 
 use super::splice::{Batch, Lane};
-use super::{CONTROL_TAG, Control, MAX_RELAYS, POLL_CANCEL, Packet, Scheduler, UDP_TAG};
+use super::{CONTROL_TAG, Control, Event, MAX_RELAYS, POLL_CANCEL, Scheduler, UDP_TAG};
 
 pub struct User {
     ring: IoUring,
     slots: Vec<Batch>,
     ready: Vec<usize>,
     done: Vec<usize>,
+    // the CQ iterator consumes on read. preserve the first non-batch CQE.
+    deferred: Option<cqueue::Entry>,
 }
 
 impl User {
@@ -29,6 +31,7 @@ impl User {
             slots: vec![Batch::default(); MAX_RELAYS],
             ready: Vec::new(),
             done: Vec::new(),
+            deferred: None,
         })
     }
 
@@ -173,7 +176,8 @@ impl Scheduler for User {
             Self::queue(&mut self.ring, op, tag)?;
         }
         let enters = self.drive(control)?;
-        control.probe.left = self.ring.completion().len() as u32;
+        control.probe.left =
+            self.ring.completion().len() as u32 + u32::from(self.deferred.is_some());
         Ok((enters, !self.done.is_empty()))
     }
 
@@ -197,33 +201,31 @@ impl User {
                     break;
                 }
             }
-            let next = self.ring.completion().next();
+            let next = self.deferred.take().or_else(|| self.ring.completion().next());
             if let Some(cqe) = next {
-                if cqe.user_data() & UDP_TAG != 0 {
-                    control.probe.consume(cqe.result() > 0);
-                    control.packets[control.received as usize] = Packet {
+                if cqe.user_data() >= POLL_CANCEL {
+                    control
+                        .probe
+                        .consume(cqe.user_data() & UDP_TAG != 0 && cqe.result() > 0);
+                    control.events[control.received as usize] = Event {
                         tag: cqe.user_data(),
                         result: cqe.result(),
                         flags: cqe.flags(),
                     };
                     control.received += 1;
-                    if control.received as usize == control.packets.len() {
+                    if control.received == control.limit {
                         break;
                     }
                     continue;
                 }
-                // control, cancellation and readiness entries occupy FIFO positions too.
-                if cqe.user_data() >= CONTROL_TAG {
-                    control.probe.consume(false);
-                }
-                // readiness and its cancellation have their own tag range.
-                if cqe.user_data() >= POLL_CANCEL {
-                    control.completed = cqe.user_data();
-                    control.result = cqe.result();
+                if control.received != 0 {
+                    // return the batch before advancing a relay or consuming a timer.
+                    self.deferred = Some(cqe);
                     break;
                 }
                 // a control event never owns a relay slot.
                 if cqe.user_data() >= CONTROL_TAG {
+                    control.probe.consume(false);
                     if cqe.result() < 0 {
                         return Err(io::Error::from_raw_os_error(-cqe.result()));
                     }
@@ -259,7 +261,7 @@ impl User {
                 self.advance(id)?;
                 continue;
             }
-            // never park with an undelivered datagram.
+            // never park with an undelivered socket event.
             if control.received != 0 {
                 break;
             }

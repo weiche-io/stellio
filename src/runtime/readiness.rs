@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll, Waker};
 
-use super::super::{Control, Interest, POLL_CANCEL};
+use super::super::{Control, Event, Interest, POLL_CANCEL};
 use super::{Local, RelayPermit, current};
 
 struct Entry {
@@ -32,7 +32,6 @@ impl Waits {
 
     /// fill the command stack in reverse so the driver submits in FIFO order.
     pub fn prepare(&mut self, control: &mut Control) -> bool {
-        control.completed = 0;
         let mut n = control.count as usize;
         while n < control.polls.len() {
             let Some(tag) = self.pending.pop_front() else { break };
@@ -50,16 +49,13 @@ impl Waits {
 
     pub fn finish(
         &mut self,
-        control: &Control,
+        event: Event,
     ) -> io::Result<(Option<Waker>, Option<RelayPermit>)> {
-        let tag = control.completed;
-        if tag == 0 {
-            return Ok((None, None));
-        }
+        let tag = event.tag;
         if tag == POLL_CANCEL {
             // cancellation can race an already completed poll. any other
             // failure risks leaving an abandoned listener open indefinitely.
-            match -control.result {
+            match -event.result {
                 0 | libc::ENOENT | libc::EALREADY => return Ok((None, None)),
                 e => return Err(io::Error::from_raw_os_error(e)),
             }
@@ -69,7 +65,7 @@ impl Waits {
             .live
             .get_mut(&tag)
             .ok_or_else(|| io::Error::other("unknown socket poll"))?;
-        entry.result = Some(control.result);
+        entry.result = Some(event.result);
         let waker = entry.waker.take();
         // retire the socket first and release application guards after
         // the caller has dropped its mutable borrow of the wait table.

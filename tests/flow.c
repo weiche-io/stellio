@@ -198,11 +198,47 @@ int main(void)
 	}
 	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
 	assert(pool.control.received == 2 && pool.control.probe.left == 1);
-	assert(pool.control.packets[0].flags == flags && pool.control.packets[0].result == 401);
-	assert(pool.control.packets[1].result == -ENOBUFS && !pool.control.packets[1].flags);
+	assert(pool.control.events[0].flags == flags && pool.control.events[0].result == 401);
+	assert(pool.control.events[1].result == -ENOBUFS && !pool.control.events[1].flags);
 	pool.control.received = 0;
 	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
 	assert(pool.control.armed == 1 && !pool.control.probe.left);
+
+	/* readiness bits and cancel acknowledgements share the datagram FIFO.
+	 * only the datagram contributes payload, even when the batch hits its
+	 * delivery limit with another ready socket behind it. */
+	pool.control = (struct control){ .armed = 3, .budget = 16, .limit = 3 };
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
+		.user_data = POLL_CANCEL + 1, .res = POLLOUT,
+	};
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
+		.user_data = UDP_TAG | 9, .res = 42, .flags = flags,
+	};
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
+		.user_data = POLL_CANCEL, .res = -ENOENT,
+	};
+	ring.entries[ring.tail++ & 3] = (struct io_uring_cqe){
+		.user_data = POLL_CANCEL + 2, .res = -ECANCELED,
+	};
+	for (int i = 0; i < 2; i++) {
+		assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
+		assert(wait.cq_wait_idx == ring.head);
+	}
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
+	assert(pool.control.received == 3 && pool.control.probe.left == 1);
+	assert(pool.control.events[0].tag == POLL_CANCEL + 1);
+	assert(pool.control.events[1].tag == (UDP_TAG | 9) && pool.control.events[1].flags == flags);
+	assert(pool.control.events[2].tag == POLL_CANCEL && pool.control.events[2].result == -ENOENT);
+	assert(pool.control.probe.taken == 3 && pool.control.probe.data == 1);
+
+	/* a lone terminal poll must return without waiting for another CQE. */
+	pool.control.received = 0;
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
+	assert(wait.cq_wait_idx == ring.head);
+	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
+	assert(pool.control.received == 1 && !pool.control.probe.left);
+	assert(pool.control.events[0].tag == POLL_CANCEL + 2);
+	assert(pool.control.events[0].result == -ECANCELED && pool.control.probe.data == 1);
 
 	/* a budget exit with only an interrupt queued cannot create data work */
 	pool = (struct scheduler) {
