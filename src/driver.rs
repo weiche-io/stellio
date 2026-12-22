@@ -31,22 +31,16 @@ pub enum Driver {
 // FIFO prefix and must start both directions before servicing completions.
 pub type Starts<'a> = vec_deque::Drain<'a, u32>;
 
+// enter count and the slot that drained, if any.
+pub type Turn = (u64, Option<usize>);
+
 // the issuer owns the sockets. a backend owns everything else needed to
 // run the slot until both directions and any cancellation have drained.
 pub trait Backend {
     fn fd(&self) -> BorrowedFd<'_>;
-    fn admit(
-        &mut self,
-        id: usize,
-        client: &TcpStream,
-        upstream: &TcpStream,
-    ) -> io::Result<()>;
+    fn admit(&mut self, id: usize, streams: &[TcpStream; 2]) -> io::Result<()>;
     fn progress(&mut self, id: usize) -> RelayProgress;
-    fn turn(
-        &mut self,
-        control: &mut Control,
-        starts: Starts<'_>,
-    ) -> io::Result<(u64, Option<usize>)>;
+    fn turn(&mut self, control: &mut Control, starts: Starts<'_>) -> io::Result<Turn>;
 
     // an outer error retires the ring. an inner error finishes just this
     // relay and returns the slot to the pool.

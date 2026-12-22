@@ -7,7 +7,8 @@ use io_uring::{IoUring, cqueue, squeue::Entry, types::Fd};
 
 use super::splice::{Batch, Engine, Lane};
 use super::{
-    CONTROL_TAG, Control, Event, MAX_RELAYS, POLL_CANCEL, UDP_TAG, driver::Starts,
+    CONTROL_TAG, Control, Event, MAX_RELAYS, POLL_CANCEL, UDP_TAG,
+    driver::{Starts, Turn},
 };
 
 pub struct User {
@@ -137,20 +138,15 @@ impl Engine for User {
     }
 
     fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        use std::os::fd::{AsRawFd, BorrowedFd};
-        // the borrow cannot outlive this driver's IoUring.
-        unsafe { BorrowedFd::borrow_raw(self.ring.as_raw_fd()) }
+        use std::os::fd::AsFd;
+        self.ring.as_fd()
     }
 
     fn batch(&mut self, id: usize) -> &mut Batch {
         &mut self.slots[id]
     }
 
-    fn turn(
-        &mut self,
-        control: &mut Control,
-        starts: Starts<'_>,
-    ) -> io::Result<(u64, Option<usize>)> {
+    fn turn(&mut self, control: &mut Control, starts: Starts<'_>) -> io::Result<Turn> {
         for (i, &fd) in control.fd.iter().enumerate() {
             // polls are one-shot. a live one still references this descriptor.
             if control.armed & (1 << i) == 0 {

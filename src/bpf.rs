@@ -9,7 +9,10 @@ use libbpf_sys as bpf;
 use linux_raw_sys::io_uring as uring;
 
 use super::splice::{Batch, Engine};
-use super::{MAX_RELAYS, driver::Starts};
+use super::{
+    Control, MAX_RELAYS,
+    driver::{Starts, Turn},
+};
 
 const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flow.bpf.o"));
 // linux 7.3 UAPI, missing from linux-raw-sys 0.12
@@ -68,7 +71,7 @@ pub struct State<T, Extra = ()> {
     completed: u32,
     goal: u32,
     fatal: i32,
-    control: super::Control,
+    control: Control,
     pub extra: Extra,
 }
 
@@ -179,9 +182,9 @@ impl<T> Ring<T> {
 impl<T, Extra> Ring<State<T, Extra>> {
     pub fn turn(
         &mut self,
-        control: &mut super::Control,
+        control: &mut Control,
         starts: Starts<'_>,
-    ) -> io::Result<(u64, Option<usize>)> {
+    ) -> io::Result<Turn> {
         let state = self.state();
         // the kernel pops from the end. all seeds run before CQ processing.
         state.queued = starts.len() as u32;
@@ -226,11 +229,7 @@ impl Engine for Bpf {
         &mut self.0.state().slots[id]
     }
 
-    fn turn(
-        &mut self,
-        control: &mut super::Control,
-        starts: Starts<'_>,
-    ) -> io::Result<(u64, Option<usize>)> {
+    fn turn(&mut self, control: &mut Control, starts: Starts<'_>) -> io::Result<Turn> {
         self.0.turn(control, starts)
     }
 }

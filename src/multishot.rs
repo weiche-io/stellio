@@ -7,9 +7,9 @@ use std::os::fd::AsRawFd;
 
 use self::buffers::{Buffers, COUNT};
 use super::{
-    MAX_RELAYS, RelayStats,
+    Control, MAX_RELAYS, RelayStats,
     bpf::Ring,
-    driver::{Backend, Starts},
+    driver::{Backend, Starts, Turn},
 };
 
 const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/multishot.bpf.o"));
@@ -140,28 +140,14 @@ impl Backend for Multishot {
         self.ring.fd().as_fd()
     }
 
-    fn admit(
-        &mut self,
-        slot: usize,
-        client: &TcpStream,
-        upstream: &TcpStream,
-    ) -> io::Result<()> {
+    fn admit(&mut self, slot: usize, streams: &[TcpStream; 2]) -> io::Result<()> {
         let buffers = self.buffers.as_ref().unwrap();
-        let state = self.ring.state();
-        let transfer = &mut state.slots[slot];
+        let transfer = &mut self.ring.state().slots[slot];
         *transfer = Transfer::default();
-        for (id, (from, to)) in
-            [(client, upstream), (upstream, client)].into_iter().enumerate()
-        {
-            transfer.lanes[id] = Lane {
-                from: from.as_raw_fd(),
-                to: to.as_raw_fd(),
-                window: Window {
-                    data: buffers.direct(2 * slot + id),
-                    ..Window::default()
-                },
-                ..Lane::default()
-            };
+        for (id, lane) in transfer.lanes.iter_mut().enumerate() {
+            lane.from = streams[id].as_raw_fd();
+            lane.to = streams[1 - id].as_raw_fd();
+            lane.window.data = buffers.direct(2 * slot + id);
         }
         Ok(())
     }
@@ -193,11 +179,7 @@ impl Backend for Multishot {
         }
     }
 
-    fn turn(
-        &mut self,
-        control: &mut super::Control,
-        starts: Starts<'_>,
-    ) -> io::Result<(u64, Option<usize>)> {
+    fn turn(&mut self, control: &mut Control, starts: Starts<'_>) -> io::Result<Turn> {
         self.ring.turn(control, starts)
     }
 

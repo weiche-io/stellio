@@ -59,17 +59,11 @@ impl Pool {
     ) -> io::Result<usize> {
         // do not change socket flags or touch a live buffer group on overflow.
         let id = *self.free.last().ok_or(io::ErrorKind::WouldBlock)?;
-        self.backend
-            .as_mut()
-            .ok_or_else(retired)?
-            .admit(id, &client, &upstream)?;
+        let streams = [client, upstream];
+        self.backend.as_mut().ok_or_else(retired)?.admit(id, &streams)?;
         self.free.pop();
         self.starts.push_back(id as u32);
-        self.slots[id] = Some(Pending {
-            key,
-            streams: [client, upstream],
-            before: self.enters,
-        });
+        self.slots[id] = Some(Pending { key, streams, before: self.enters });
         Ok(id)
     }
 

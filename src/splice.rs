@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 
 use super::{
     Control, RelayProgress, RelayStats,
-    driver::{Backend, Starts},
+    driver::{Backend, Starts, Turn},
 };
 
 #[repr(C)]
@@ -100,11 +100,7 @@ pub trait Engine: Sized {
     fn new(capacity: usize) -> io::Result<Self>;
     fn fd(&self) -> std::os::fd::BorrowedFd<'_>;
     fn batch(&mut self, id: usize) -> &mut Batch;
-    fn turn(
-        &mut self,
-        control: &mut Control,
-        starts: Starts<'_>,
-    ) -> io::Result<(u64, Option<usize>)>;
+    fn turn(&mut self, control: &mut Control, starts: Starts<'_>) -> io::Result<Turn>;
 }
 
 pub struct Splice<E> {
@@ -127,12 +123,8 @@ impl<E: Engine> Backend for Splice<E> {
         self.engine.fd()
     }
 
-    fn admit(
-        &mut self,
-        id: usize,
-        client: &TcpStream,
-        upstream: &TcpStream,
-    ) -> io::Result<()> {
+    fn admit(&mut self, id: usize, streams: &[TcpStream; 2]) -> io::Result<()> {
+        let [client, upstream] = streams;
         client.set_nonblocking(true)?;
         upstream.set_nonblocking(true)?;
         let pipes = [io::pipe()?, io::pipe()?];
@@ -149,11 +141,7 @@ impl<E: Engine> Backend for Splice<E> {
         self.engine.batch(id).progress()
     }
 
-    fn turn(
-        &mut self,
-        control: &mut Control,
-        starts: Starts<'_>,
-    ) -> io::Result<(u64, Option<usize>)> {
+    fn turn(&mut self, control: &mut Control, starts: Starts<'_>) -> io::Result<Turn> {
         self.engine.turn(control, starts)
     }
 
