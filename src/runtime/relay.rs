@@ -31,8 +31,11 @@ struct Request {
 }
 
 impl Request {
-    fn worker(&self) -> Rc<Local> {
-        self.owner.upgrade().expect("relay outlived its worker")
+    fn worker(&self) -> Result<Rc<Local>> {
+        // a borrowed relay can be polled after the original ring was retired.
+        self.owner
+            .upgrade()
+            .ok_or_else(|| std::io::ErrorKind::BrokenPipe.into())
     }
 }
 
@@ -61,7 +64,7 @@ impl Future for Request {
     type Output = Result<RelayStats>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let local = self.worker();
+        let local = self.worker()?;
         let mut relays = local.relays.borrow_mut();
         let entry = relays.get_mut(&self.id).unwrap();
         if let Some(report) = entry.result.take() {
@@ -169,7 +172,7 @@ impl RelayPermit {
             if let Ok(result) = super::time::timeout(period, &mut request).await {
                 return result;
             }
-            let progress = request.worker().pool.borrow_mut().progress(request.slot)?;
+            let progress = request.worker()?.pool.borrow_mut().progress(request.slot)?;
             // a revoked observation must not keep waking an idle relay.
             if !on_progress(progress) {
                 return request.await;

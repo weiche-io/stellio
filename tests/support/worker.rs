@@ -102,6 +102,40 @@ fn shutdown_returns_assigned_slots_but_keeps_external_reservations() -> io::Resu
 }
 
 #[test]
+fn borrowed_io_reports_shutdown_when_polled_again() -> io::Result<()> {
+    use futures::FutureExt;
+    let mut worker = Runtime::for_worker(1, 3, 4)?;
+    let active = Pair::new()?;
+    let first = Pair::new()?;
+    let second = Pair::new()?;
+    let mut running = Box::pin(relay(active.down, active.up));
+    let mut assigned = Box::pin(relay(first.down, first.up));
+    let mut queued = Box::pin(relay(second.down, second.up));
+    let listener = stellio::net::TcpListener::bind("[::]:0".parse().unwrap())?;
+    let mut accept = Box::pin(listener.accept());
+    worker.block_on(async {
+        // leave a relay and a socket poll registered, with two FIFO waiters.
+        assert!(futures::poll!(&mut running).is_pending());
+        assert!(futures::poll!(&mut assigned).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        assert!(futures::poll!(&mut accept).is_pending());
+    })?;
+    worker.shutdown()?;
+    // retirement assigns the only slot to the first waiter. even the
+    // unassigned tail must fail immediately, before the head is polled.
+    for result in [
+        queued.now_or_never().unwrap().map(drop),
+        assigned.now_or_never().unwrap().map(drop),
+        running.now_or_never().unwrap().map(drop),
+        accept.now_or_never().unwrap().map(drop),
+    ] {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    }
+    assert_eq!(worker.handle().pressure().reserved, 0);
+    Ok(())
+}
+
+#[test]
 fn stopping_observations_leaves_the_admitted_relay_running() -> io::Result<()> {
     use std::cell::Cell;
     use stellio::net::TcpStream;

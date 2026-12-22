@@ -2,6 +2,8 @@
 //! handoff, upstream setup and kernel drain. telemetry never changes its hard limit.
 use super::{super::Driver, pressure::Sample};
 use asyncband::semaphore::Semaphore;
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::{
     Arc, Mutex,
     atomic::{
@@ -9,6 +11,7 @@ use std::sync::{
         Ordering::{Acquire, Relaxed, Release},
     },
 };
+use std::task::Poll;
 
 /// lifecycle of a worker, observable through [Handle::state] after it stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,12 +180,19 @@ impl Handle {
     // only the issuer waits. dropping the acquire future returns even a
     // slot assigned by a remote thread just before cancellation.
     pub(super) async fn reserve(self) -> std::io::Result<RelayPermit> {
-        let slot = self.0.slots.acquire(1).await;
-        // a borrowed waiter can outlive its issuer and resume elsewhere.
-        if !self.accepting() {
-            return Err(std::io::ErrorKind::BrokenPipe.into());
+        {
+            let mut acquire = pin!(self.0.slots.acquire(1));
+            poll_fn(|cx| {
+                // a borrowed waiter can outlive its issuer. fail even if
+                // an external permit prevents this acquisition from completing.
+                if !self.accepting() {
+                    return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe));
+                }
+                acquire.as_mut().poll(cx).map(Ok)
+            })
+            .await?
+            .forget();
         }
-        slot.forget();
         Ok(RelayPermit { owner: self, guard: None })
     }
 

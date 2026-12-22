@@ -153,7 +153,8 @@ impl Future for Registration {
     type Output = io::Result<()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let local = self.owner.upgrade().expect("poll outlived its worker");
+        // a borrowed socket can survive shutdown of the issuing worker.
+        let local = self.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
         let mut waits = local.waits.borrow_mut();
         let entry = waits.live.get_mut(&self.tag).unwrap();
         match entry.result {
