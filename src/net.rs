@@ -6,9 +6,14 @@
 //!   [UdpSocket::into_multishot] and drop each [Datagram] to recycle its buffer.
 //! - wrap a preconfigured socket in [PollSocket] to drive a poll-based protocol.
 //!
-//! a pending operation never lends a caller's slice to the kernel.
+//! TCP transfers return the owned buffer on success and on I/O errors.
+//! dropping an operation requests cancellation and forfeits its buffer.
+//! polling an in-flight operation on a foreign worker or failing to confirm
+//! kernel retirement returns an error with empty storage. the original buffer
+//! must stay with its issuer while the kernel may still reference it.
 mod poll;
 mod queue;
+pub use compio_buf::BufResult;
 pub use queue::SendQueue;
 mod transfer;
 mod udp;
@@ -209,14 +214,15 @@ impl TcpStream {
     async fn copy_into(&self, buf: &mut [u8], peek: bool) -> io::Result<usize> {
         let limit = if peek { buf.len() } else { buf.len().min(SCRATCH) };
         let storage = scratch(limit);
-        let (bytes, n) =
-            Recv(submit(self.0.clone(), Request::Recv(storage, peek, limit), None))
-                .await?;
-        buf[..n].copy_from_slice(&bytes);
+        let BufResult(result, bytes) =
+            Recv(submit(self.0.clone(), Request::Recv(storage, peek, limit), None)).await;
+        if let Ok(n) = result {
+            buf[..n].copy_from_slice(&bytes);
+        }
         if bytes.capacity() <= SCRATCH {
             BUFFER.set(bytes);
         }
-        Ok(n)
+        result
     }
 
     /// fill `buf` or return [`io::ErrorKind::UnexpectedEof`] on early EOF.
@@ -243,11 +249,11 @@ impl TcpStream {
         let len = buf.len().min(SCRATCH);
         let mut storage = scratch(len);
         storage.extend_from_slice(&buf[..len]);
-        let (storage, n) = self.send(storage.freeze()).await?;
+        let BufResult(result, storage) = self.send(storage.freeze()).await;
         if let Ok(storage) = storage.try_into_mut() {
             BUFFER.set(storage);
         }
-        Ok(n)
+        result
     }
 
     /// write all of `buf`. cancellation cannot undo an already written prefix.
@@ -286,6 +292,7 @@ impl TcpStream {
 
     /// send a full batch without copying its contents. reuse the returned
     /// [SendQueue] for the next batch, including its scatter metadata.
+    /// success reports total bytes sent. an I/O error returns the unsent suffix.
     pub fn send_vectored(&self, parts: impl Into<SendQueue>) -> SendBatch {
         let mut queue = parts.into();
         queue.prepare();

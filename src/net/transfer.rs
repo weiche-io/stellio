@@ -5,10 +5,9 @@ use super::super::runtime::{
     request::Request,
     socket::Stream,
 };
-use super::SendQueue;
+use super::{BufResult, SendQueue};
 use bytes::{Bytes, BytesMut};
 use std::{
-    io,
     pin::Pin,
     rc::Rc,
     task::{Context, Poll, ready},
@@ -18,16 +17,18 @@ use std::{
 pub struct Recv(pub(super) Submission);
 
 impl Future for Recv {
-    type Output = io::Result<(BytesMut, usize)>;
+    type Output = BufResult<usize, BytesMut>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let (Request::Recv(mut buf, ..), n, _) = ready!(Pin::new(&mut self.0).poll(cx))?
-        else {
-            unreachable!()
-        };
-        // the terminal recv CQE initializes exactly n bytes of the spare tail.
-        unsafe { buf.set_len(buf.len() + n) };
-        Poll::Ready(Ok((buf, n)))
+        let BufResult(result, mut buf) = ready!(self.0.poll_transfer(cx, |request| {
+            let Request::Recv(buf, ..) = request else { unreachable!() };
+            buf
+        }));
+        if let Ok(n) = result {
+            // only a successful recv CQE initializes the spare tail.
+            unsafe { buf.set_len(buf.len() + n) };
+        }
+        Poll::Ready(BufResult(result, buf))
     }
 }
 
@@ -35,13 +36,13 @@ impl Future for Recv {
 pub struct SendBytes(pub(super) Submission);
 
 impl Future for SendBytes {
-    type Output = io::Result<(Bytes, usize)>;
+    type Output = BufResult<usize, Bytes>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let (Request::Send(buf), n, _) = ready!(Pin::new(&mut self.0).poll(cx))? else {
-            unreachable!()
-        };
-        Poll::Ready(Ok((buf, n)))
+        self.0.poll_transfer(cx, |request| {
+            let Request::Send(buf) = request else { unreachable!() };
+            buf
+        })
     }
 }
 
@@ -65,20 +66,22 @@ impl SendBatch {
 }
 
 impl Future for SendBatch {
-    type Output = io::Result<SendQueue>;
+    type Output = BufResult<usize, SendQueue>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         loop {
-            let (Request::Gather(mut queue), n, _) =
-                ready!(Pin::new(&mut self.pending).poll(cx))?
-            else {
-                unreachable!()
-            };
-            self.sent += n;
-            queue.advance(n)?;
-            if queue.is_empty() {
+            let BufResult(result, mut queue) =
+                ready!(self.pending.poll_transfer(cx, |request| {
+                    let Request::Gather(queue) = request else { unreachable!() };
+                    queue
+                }));
+            let progress = result.and_then(|n| {
+                self.sent += n;
+                queue.advance(n)
+            });
+            if progress.is_err() || queue.is_empty() {
                 self.socket = None;
-                return Poll::Ready(Ok(queue));
+                return Poll::Ready(BufResult(progress.map(|()| self.sent), queue));
             }
             self.pending = submit(
                 self.socket.as_ref().unwrap().clone(),

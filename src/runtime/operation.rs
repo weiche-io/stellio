@@ -1,6 +1,8 @@
 //! one-shot socket commands share the worker ring and cancellation protocol.
 use super::slots::Slots;
-use std::collections::VecDeque;
+use compio_buf::BufResult;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
@@ -16,6 +18,7 @@ pub struct Entry {
     permit: Option<RelayPermit>,
     request: Request,
     submitted: bool,
+    abandoned: bool,
     waker: Option<Waker>,
     result: Option<i32>,
 }
@@ -38,6 +41,28 @@ pub struct Waits {
     live: Slots<Entry>,
     armed: usize,
     draining: bool,
+    returned: Returned,
+}
+
+// only used at worker teardown. a borrowed future may outlive the issuer,
+// but must not keep its ring, task graph, descriptors or permits alive.
+type Returned = Rc<RefCell<HashMap<u64, Request>>>;
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        let mut returned = self.returned.borrow_mut();
+        for (tag, entry) in self.live.iter_mut() {
+            if !entry.abandoned
+                && matches!(
+                    entry.request,
+                    Request::Recv(..) | Request::Send(_) | Request::Gather(_)
+                )
+            {
+                returned
+                    .insert(tag, std::mem::replace(&mut entry.request, Request::Poll(0)));
+            }
+        }
+    }
 }
 
 impl Waits {
@@ -134,17 +159,26 @@ impl Waits {
 
 pub struct Registration {
     owner: Weak<Local>,
+    returned: Returned,
     tag: u64,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let Some(local) = self.owner.upgrade() else { return };
+        if self.tag == 0 {
+            return;
+        }
+        let Some(local) = self.owner.upgrade() else {
+            let retired = self.returned.borrow_mut().remove(&self.tag);
+            drop(retired);
+            return;
+        };
         let mut waits = local.waits.borrow_mut();
         let Some(entry) = waits.live.get_mut(self.tag) else { return };
         // keep every address alive even while its SQE remains in the user SQ.
         if entry.submitted && entry.result.is_none() {
             entry.socket.cancel();
+            entry.abandoned = true;
             entry.waker = None;
             waits.pending.push_back(self.tag);
         } else {
@@ -173,12 +207,17 @@ fn register(
             permit,
             request,
             submitted: false,
+            abandoned: false,
             waker: None,
             result: None,
         },
     );
     waits.pending.push_back(tag);
-    Registration { owner: Rc::downgrade(&local), tag }
+    Registration {
+        owner: Rc::downgrade(&local),
+        returned: waits.returned.clone(),
+        tag,
+    }
 }
 
 // keep unpolled buffers outside the worker so constructing a future never
@@ -204,37 +243,62 @@ pub fn shared(
     Submission::New(Source::Shared(socket), request, permit)
 }
 
-impl Future for Submission {
-    type Output = io::Result<(Request, usize, Option<RelayPermit>)>;
+type Completion = BufResult<usize, (Option<Request>, Option<RelayPermit>)>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let state = self.get_mut();
-        if let Self::New(socket, request, permit) = state {
-            let lease = std::task::ready!(socket.acquire(request, cx))?;
+impl Submission {
+    /// reclaim a completed transfer, including socket errors. a rejected
+    /// foreign poll or an unconfirmed kernel cancellation has no safe payload.
+    pub fn poll_transfer<B: Default>(
+        &mut self,
+        cx: &mut Context<'_>,
+        take: impl FnOnce(Request) -> B,
+    ) -> Poll<BufResult<usize, B>> {
+        self.poll_owned(cx).map(|completion| {
+            completion.map_buffer(|(request, _)| request.map(take).unwrap_or_default())
+        })
+    }
+
+    fn poll_owned(&mut self, cx: &mut Context<'_>) -> Poll<Completion> {
+        if let Self::New(socket, request, permit) = self {
+            let lease = std::task::ready!(socket.acquire(request, cx));
             let request = std::mem::replace(request, Request::Poll(0));
+            let permit = permit.take();
+            let lease = match lease {
+                Ok(lease) => lease,
+                Err(e) => return Poll::Ready(BufResult(Err(e), (Some(request), permit))),
+            };
             // no receive window or payload means no kernel operation, even
             // for a peek that would otherwise wait for the low watermark.
             if matches!(&request, Request::Recv(buf, _, limit) if *limit == 0 || buf.len() == buf.capacity())
                 || matches!(&request, Request::Send(buf) if buf.is_empty())
                 || matches!(&request, Request::Gather(msg) if msg.is_empty())
             {
-                return Poll::Ready(Ok((request, 0, permit.take())));
+                return Poll::Ready(BufResult(Ok(0), (Some(request), permit)));
             }
-            *state = Self::Pending(register(lease, request, permit.take()));
+            *self = Self::Pending(register(lease, request, permit));
         }
-        let Self::Pending(registration) = state else { unreachable!() };
+        let Self::Pending(registration) = self else { unreachable!() };
         registration.complete(cx)
     }
 }
 
+impl Future for Submission {
+    type Output = io::Result<(Request, usize, Option<RelayPermit>)>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let BufResult(result, (request, permit)) = std::task::ready!(self.poll_owned(cx));
+        Poll::Ready(result.map(|n| (request.unwrap(), n, permit)))
+    }
+}
+
 impl Registration {
-    fn complete(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<io::Result<(Request, usize, Option<RelayPermit>)>> {
-        // a borrowed socket can survive shutdown of the issuing worker.
-        check_owner(&self.owner)?;
-        let local = self.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+    fn complete(&mut self, cx: &mut Context<'_>) -> Poll<Completion> {
+        // a foreign issuer cannot reclaim a buffer still referenced by the ring.
+        if let Err(error) = check_owner(&self.owner) {
+            let request = self.returned.borrow_mut().remove(&self.tag);
+            return Poll::Ready(BufResult(Err(error), (request, None)));
+        }
+        let local = self.owner.upgrade().expect("active worker");
         let mut waits = local.waits.borrow_mut();
         let entry = waits.live.get_mut(self.tag).unwrap();
         let Some(n) = entry.result else {
@@ -242,13 +306,12 @@ impl Registration {
             return Poll::Pending;
         };
         let entry = waits.live.remove(self.tag).unwrap();
-        self.owner = Weak::new();
+        self.tag = 0;
         // a payload guard can register more work when dropped.
         drop(waits);
-        if n < 0 {
-            return Poll::Ready(Err(io::Error::from_raw_os_error(-n)));
-        }
-        Poll::Ready(Ok((entry.request, n as usize, entry.permit)))
+        let result =
+            if n < 0 { Err(io::Error::from_raw_os_error(-n)) } else { Ok(n as usize) };
+        Poll::Ready(BufResult(result, (Some(entry.request), entry.permit)))
     }
 }
 
@@ -256,6 +319,6 @@ impl Future for Registration {
     type Output = io::Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.complete(cx).map_ok(drop)
+        self.complete(cx).map(|completion| completion.0.map(drop))
     }
 }

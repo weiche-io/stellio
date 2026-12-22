@@ -70,12 +70,14 @@ fn owned_buffers_survive_short_sends_and_half_close() -> std::io::Result<()> {
                 server.write_all(b"x").await?;
                 // queued data still needs a turn and a CQE before ownership returns.
                 assert!(futures::poll!(&mut recv).is_pending());
-                let (buf, n) = recv.await?;
+                let (n, buf) = recv.await.unwrap();
                 assert_eq!((buf.as_ptr(), n, &buf[..]), (address, 1, &b"headx"[..]));
                 let parts: Vec<_> =
                     (0..137).map(|i| Bytes::from(vec![i; 8192])).collect();
                 let write = async {
-                    let empty = client.send_vectored(parts).await?;
+                    let (sent, empty) = client.send_vectored(parts).await.unwrap();
+                    // a gather reports cumulative progress across all submissions.
+                    assert_eq!(sent, 137 * 8192);
                     assert!(empty.is_empty());
                     client.shutdown(Shutdown::Write).await
                 };
@@ -173,7 +175,10 @@ fn tcp_direction_and_issuer_are_exclusive_until_retirement() -> std::io::Result<
         sleep(Duration::from_millis(1)).await;
     })?;
     // replacing the issuer's waker would leave the foreign runtime asleep.
-    let err = away.block_on(timeout(Duration::from_secs(1), &mut rx))??.unwrap_err();
+    let err = away
+        .block_on(timeout(Duration::from_secs(1), &mut rx))??
+        .0
+        .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     drop(rx);
     home.block_on(timeout(Duration::from_secs(1), stream.settle()))???;
@@ -206,9 +211,9 @@ fn receive_window_preserves_the_next_record() -> std::io::Result<()> {
     Runtime::new()?.block_on(async {
         let mut buf = BytesMut::with_capacity(4096);
         buf.extend_from_slice(b"head");
-        let (buf, n) = tcp.recv_limit(buf, 0).await?;
+        let (n, buf) = tcp.recv_limit(buf, 0).await.unwrap();
         assert_eq!(n, 0);
-        let (buf, n) = tcp.recv_limit(buf, 2).await?;
+        let (n, buf) = tcp.recv_limit(buf, 2).await.unwrap();
         assert_eq!((buf.as_ref(), n), (&b"headab"[..], 2));
         assert_eq!(tcp.peek(&mut [0; 128]).await?, 4);
         let mut next = [0; 1];
