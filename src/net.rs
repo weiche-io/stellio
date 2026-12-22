@@ -17,6 +17,7 @@ pub use self::transfer::{Recv, SendBatch, SendBytes};
 pub use self::udp::{Datagram, MultishotUdp, Transmit, UdpReceiver, UdpSocket};
 
 use bytes::{Buf, Bytes, BytesMut};
+use std::cell::Cell;
 use std::io;
 use std::net::{self, Shutdown, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
@@ -30,6 +31,21 @@ use super::runtime::{
     socket::Stream,
 };
 use super::{Relay, RelayPermit, RelayStats, relay};
+
+// keep at most one completed allocation of each kind per issuer thread.
+// a cancelled operation retains its own storage until retirement.
+const SCRATCH: usize = 64 * 1024;
+thread_local! {
+    static BUFFER: Cell<BytesMut> = Cell::new(BytesMut::new());
+    static ADDRESS: Cell<Option<Box<SockAddr>>> = const { Cell::new(None) };
+}
+
+fn scratch(n: usize) -> BytesMut {
+    let mut buf = BUFFER.take();
+    buf.clear();
+    buf.reserve(n);
+    buf
+}
 
 /// a local TCP listener. an unspecified IPv6 address also accepts IPv4 peers.
 pub struct TcpListener(Rc<net::TcpListener>);
@@ -98,8 +114,18 @@ impl TcpStream {
         let remote = SockAddr::from(address);
         let socket = Socket::new(remote.domain(), Type::STREAM, Some(Protocol::TCP))?;
         let stream = Self(Stream::new(socket.into()));
-        let (_, _, permit) =
-            submit(stream.0.clone(), Request::Connect(Box::new(remote)), permit).await?;
+        let addr = if let Some(mut addr) = ADDRESS.take() {
+            *addr = remote;
+            addr
+        } else {
+            Box::new(remote)
+        };
+        let (Request::Connect(addr), _, permit) =
+            submit(stream.0.clone(), Request::Connect(addr), permit).await?
+        else {
+            unreachable!()
+        };
+        ADDRESS.set(Some(addr));
         Ok((stream, permit))
     }
 
@@ -160,7 +186,12 @@ impl TcpStream {
     /// it with the number of new bytes. reserve space before calling. zero
     /// with a nonempty receive window indicates EOF.
     pub fn recv(&self, buf: BytesMut) -> Recv {
-        Recv(submit(self.0.clone(), Request::Recv(buf, false), None))
+        self.recv_limit(buf, usize::MAX)
+    }
+
+    /// append at most `limit` bytes, even if the allocator provided extra space.
+    pub fn recv_limit(&self, buf: BytesMut, limit: usize) -> Recv {
+        Recv(submit(self.0.clone(), Request::Recv(buf, false, limit), None))
     }
 
     /// peek without consuming bytes. the kernel waits for SO_RCVLOWAT before
@@ -176,10 +207,15 @@ impl TcpStream {
     }
 
     async fn copy_into(&self, buf: &mut [u8], peek: bool) -> io::Result<usize> {
-        let storage = BytesMut::with_capacity(buf.len());
+        let limit = if peek { buf.len() } else { buf.len().min(SCRATCH) };
+        let storage = scratch(limit);
         let (bytes, n) =
-            Recv(submit(self.0.clone(), Request::Recv(storage, peek), None)).await?;
+            Recv(submit(self.0.clone(), Request::Recv(storage, peek, limit), None))
+                .await?;
         buf[..n].copy_from_slice(&bytes);
+        if bytes.capacity() <= SCRATCH {
+            BUFFER.set(bytes);
+        }
         Ok(n)
     }
 
@@ -204,20 +240,33 @@ impl TcpStream {
 
     /// copy a slice into a single owned send. a short completion is possible.
     pub async fn write(&self, buf: &[u8]) -> io::Result<usize> {
-        self.send(Bytes::copy_from_slice(buf)).await.map(|(_, n)| n)
+        let len = buf.len().min(SCRATCH);
+        let mut storage = scratch(len);
+        storage.extend_from_slice(&buf[..len]);
+        let (storage, n) = self.send(storage.freeze()).await?;
+        if let Ok(storage) = storage.try_into_mut() {
+            BUFFER.set(storage);
+        }
+        Ok(n)
     }
 
     /// write all of `buf`. cancellation cannot undo an already written prefix.
-    pub async fn write_all(&self, buf: &[u8]) -> io::Result<()> {
-        self.prefix(buf, None).await.map(drop)
+    pub async fn write_all(&self, mut buf: &[u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.write(buf).await?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            buf = &buf[n..];
+        }
+        Ok(())
     }
 
     async fn prefix(
         &self,
-        buf: &[u8],
+        mut bytes: Bytes,
         mut permit: Option<RelayPermit>,
     ) -> io::Result<Option<RelayPermit>> {
-        let mut bytes = Bytes::copy_from_slice(buf);
         while !bytes.is_empty() {
             let (Request::Send(mut rest), n, held) =
                 submit(self.0.clone(), Request::Send(bytes), permit).await?
@@ -293,7 +342,7 @@ impl Session<TcpStream> {
 
     /// forward bytes consumed during routing. dropping the future abandons
     /// the session and keeps the slot charged through any pending send.
-    pub async fn write_prefix(mut self, bytes: &[u8]) -> io::Result<Self> {
+    pub async fn write_prefix(mut self, bytes: Bytes) -> io::Result<Self> {
         self.permit.check_owner()?;
         self.permit = self.upstream.prefix(bytes, Some(self.permit)).await?.unwrap();
         Ok(self)

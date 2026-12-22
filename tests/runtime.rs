@@ -281,7 +281,7 @@ fn setup_credit_survives_a_cancelled_send() -> io::Result<()> {
         let _client = std::net::TcpStream::connect(listener.local_addr()?)?;
         let client = stellio::net::TcpStream::from_std(listener.accept()?.0)?;
         let setup = permit.bind(client)?.with_upstream(upstream);
-        let mut prefix = Box::pin(setup.write_prefix(&bytes));
+        let mut prefix = Box::pin(setup.write_prefix(bytes.into()));
         // keep polling until the receiver window closes with a send in flight.
         assert!(timeout(Duration::from_millis(20), &mut prefix).await.is_err());
         drop(prefix);

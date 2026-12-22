@@ -409,7 +409,7 @@ fn session_replays_prefix_once_before_starting_the_relay() -> io::Result<()> {
         let session = session.connect(listener.local_addr()?).await?;
         session.upstream().set_nodelay(true)?;
         let (server, _) = listener.accept().await?;
-        let session = session.write_prefix(b"header").await?;
+        let session = session.write_prefix(bytes::Bytes::from_static(b"header")).await?;
         // a bound session owns capacity without publishing a running transfer.
         assert_eq!(handle.capacity().running, 0);
         assert!(handle.try_reserve().is_none());

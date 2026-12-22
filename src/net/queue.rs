@@ -37,7 +37,7 @@ impl SendQueue {
 
     /// skip empty frames before submitting the next batch.
     pub fn prepare(&mut self) {
-        self.parts.retain(|part| !part.is_empty());
+        self.parts().retain(|part| !part.is_empty());
     }
 
     /// return whether all output has been consumed.

@@ -21,7 +21,7 @@ impl Future for Recv {
     type Output = io::Result<(BytesMut, usize)>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let (Request::Recv(mut buf, _), n, _) = ready!(Pin::new(&mut self.0).poll(cx))?
+        let (Request::Recv(mut buf, ..), n, _) = ready!(Pin::new(&mut self.0).poll(cx))?
         else {
             unreachable!()
         };

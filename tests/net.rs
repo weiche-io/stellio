@@ -192,3 +192,31 @@ fn tcp_direction_and_issuer_are_exclusive_until_retirement() -> std::io::Result<
         Ok::<_, io::Error>(())
     })?
 }
+
+#[test]
+fn receive_window_preserves_the_next_record() -> std::io::Result<()> {
+    use bytes::BytesMut;
+    use std::io::Write;
+    use stellio::{Runtime, net::TcpStream};
+
+    let listener = std::net::TcpListener::bind("[::1]:0")?;
+    let mut peer = std::net::TcpStream::connect(listener.local_addr()?)?;
+    peer.write_all(b"abcdef")?;
+    let tcp = TcpStream::from_std(listener.accept()?.0)?;
+    Runtime::new()?.block_on(async {
+        let mut buf = BytesMut::with_capacity(4096);
+        buf.extend_from_slice(b"head");
+        let (buf, n) = tcp.recv_limit(buf, 0).await?;
+        assert_eq!(n, 0);
+        let (buf, n) = tcp.recv_limit(buf, 2).await?;
+        assert_eq!((buf.as_ref(), n), (&b"headab"[..], 2));
+        assert_eq!(tcp.peek(&mut [0; 128]).await?, 4);
+        let mut next = [0; 1];
+        tcp.read_exact(&mut next).await?;
+        assert_eq!(&next, b"c");
+        let mut tail = [0; 3];
+        tcp.read_exact(&mut tail).await?;
+        assert_eq!(&tail, b"def");
+        Ok(())
+    })?
+}

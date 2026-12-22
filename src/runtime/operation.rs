@@ -214,7 +214,7 @@ impl Future for Submission {
             let request = std::mem::replace(request, Request::Poll(0));
             // no receive window or payload means no kernel operation, even
             // for a peek that would otherwise wait for the low watermark.
-            if matches!(&request, Request::Recv(buf, _) if buf.len() == buf.capacity())
+            if matches!(&request, Request::Recv(buf, _, limit) if *limit == 0 || buf.len() == buf.capacity())
                 || matches!(&request, Request::Send(buf) if buf.is_empty())
                 || matches!(&request, Request::Gather(msg) if msg.is_empty())
             {
