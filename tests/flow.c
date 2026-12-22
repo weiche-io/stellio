@@ -8,24 +8,28 @@ static struct {
 	__u32 head, tail;
 	struct io_uring_cqe entries[4];
 } ring;
-static struct io_uring_sqe sq;
-static int accepted = 1;
+static struct io_uring_sqe entries[2];
+#define sq entries[0]
+static unsigned accepted = 2, submitted;
 
 __u8 *bpf_io_uring_get_region(struct iou_ctx *ctx, __u32 id, unsigned long size)
 {
 	/* model the region bounds enforced by the two kernel mappings */
 	if (id == IOU_REGION_CQ && size <= sizeof(ring))
 		return (void *)&ring;
-	if (id == IOU_REGION_SQ && size <= sizeof(sq))
-		return (void *)&sq;
+	if (id == IOU_REGION_SQ && size <= sizeof(entries))
+		return (void *)entries;
 	return NULL;
 }
 
 int bpf_io_uring_submit_sqes(struct iou_ctx *ctx, __u32 n)
 {
-	/* only slot zero is available for each submission */
-	assert(n == 1 && (sq.opcode != IORING_OP_SPLICE || sq.len));
-	return accepted;
+	/* the duplex submission must fit the mapping and use both SQEs */
+	assert(n && n <= 2);
+	for (unsigned i = 0; i < n; i++)
+		assert(entries[i].opcode != IORING_OP_SPLICE || entries[i].len);
+	submitted = n;
+	return n < accepted ? n : accepted;
 }
 
 static int tick(void)
@@ -97,7 +101,12 @@ int main(void)
 	accepted = 0;
 	assert(start() && pool.fatal == -EIO);
 	pool.fatal = 0;
+	/* accepting just one half must also retire the ring */
 	accepted = 1;
+	work = (struct batch){ .branches = { stream(), stream() } };
+	assert(start() && pool.fatal == -EIO);
+	pool.fatal = 0;
+	accepted = 2;
 
 	/* both branches must start even when the first socket is idle */
 	work = (struct batch){ .branches = { stream(), stream() } };
@@ -299,7 +308,8 @@ int main(void)
 	};
 	work = (struct batch){ .branches = { stream(), stream() } };
 	assert(____step(NULL, NULL, &wait) == IOU_LOOP_CONTINUE);
-	assert(wait.cq_wait_idx == ring.head && pool.queued == 1);
+	assert(wait.cq_wait_idx == ring.head && !pool.queued && submitted == 2);
+	assert(sq.user_data == 0 && entries[1].user_data == 1);
 	assert(____step(NULL, NULL, &wait) == IOU_LOOP_STOP);
 	assert(job.pending && peer->pending && !pool.queued && !pool.fatal);
 	assert(!pool.control.probe.taken);

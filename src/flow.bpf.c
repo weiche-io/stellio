@@ -84,9 +84,12 @@ static __always_inline void complete_op(struct lane *p, int n)
 	}
 }
 
-static __always_inline void prepare(struct lane *p, struct io_uring_sqe *sqe)
+static __always_inline int prepare(struct lane *p, struct io_uring_sqe *sqe, __u64 tag)
 {
-	*sqe = (struct io_uring_sqe){ .fd = p->output };
+	if (!ready(p))
+		return 0;
+	p->pending = 1;
+	*sqe = (struct io_uring_sqe){ .fd = p->output, .user_data = tag };
 	if (p->eof) {
 		sqe->opcode = IORING_OP_SHUTDOWN;
 		sqe->len = 1; /* SHUT_WR */
@@ -102,6 +105,7 @@ static __always_inline void prepare(struct lane *p, struct io_uring_sqe *sqe)
 		sqe->off = -1;
 		sqe->len = p->buffered ? p->buffered : p->window;
 	}
+	return 1;
 }
 
 SEC("struct_ops.s/step")
@@ -110,7 +114,7 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 	void *base = bpf_io_uring_get_region(ring, IOU_REGION_CQ,
 		cq.cqes + (cq.mask + 1) * sizeof(struct io_uring_cqe));
 	struct io_uring_sqe *sqe = (void *)bpf_io_uring_get_region(
-		ring, IOU_REGION_SQ, sizeof(*sqe));
+		ring, IOU_REGION_SQ, 2 * sizeof(*sqe));
 
 	/* region sizes belong to this ring's setup, never guess offsets */
 	if (!base || !sqe)
@@ -129,8 +133,7 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 	__u32 queued = pool.queued, slot, lane = 0;
 	int n = 0, completion = !queued;
 
-	/* seed each admission before servicing CQEs. a new session needs
-	 * at most two turns before both branches can progress on their own. */
+	/* start both directions together before servicing any CQEs. */
 	if (queued) {
 		/* bound the index from the writable map */
 		if (queued > SLOTS)
@@ -192,27 +195,17 @@ int BPF_PROG(step, struct iou_ctx *ring, struct iou_loop_params *wait)
 			job->cancel = 1;
 			submit = 1;
 		}
-	} else if (ready(a) || ready(b)) {
-		__u32 id = !ready(a);
-		struct lane *p = id ? b : a;
-
-		prepare(p, sqe);
-		p->pending = submit = 1;
-		sqe->user_data = key | id;
+	} else {
+		submit = prepare(a, sqe, key);
+		submit += prepare(b, sqe + submit, key | 1);
 	}
 
 	if (submit) {
-		int ret = bpf_io_uring_submit_sqes(ring, 1);
+		int ret = bpf_io_uring_submit_sqes(ring, submit);
 
-		/* waiting for an unaccepted SQE would stall both branches */
-		if (ret != 1)
+		/* even a partial submission leaves a branch waiting forever */
+		if (ret != submit)
 			return fatal(ret < 0 ? ret : -EIO);
-	}
-
-	if (!failed(job) && (ready(a) || ready(b))) {
-		/* a fresh sibling needs another turn */
-		pool.start[queued] = slot;
-		pool.queued = ++queued;
 	} else if (!a->pending && !b->pending && job->cancel != 1) {
 		__u32 done = pool.completed;
 
