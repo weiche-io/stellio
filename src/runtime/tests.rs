@@ -226,3 +226,105 @@ fn socket_cancellation_and_datagrams_share_the_batch() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn starts_and_polls_have_independent_quotas() -> io::Result<()> {
+    use super::super::{Interest, POLL_CANCEL};
+    use std::os::fd::AsRawFd;
+
+    for index in [0, 1, 3] {
+        let socket = std::net::UdpSocket::bind("[::1]:0")?;
+        let (client, down) = pair()?;
+        let (_b, up) = pair()?;
+        let (second, down2) = pair()?;
+        let (_d, up2) = pair()?;
+        client.shutdown(Shutdown::Write)?;
+        second.shutdown(Shutdown::Write)?;
+        let mut runtime = Runtime::for_worker(2, index, 4)?;
+        let worker = runtime.worker.as_mut().unwrap();
+        let mut pool = worker.local.pool.borrow_mut();
+        let first = pool.admit(1, down, up)?;
+        let last = pool.admit(2, down2, up2)?;
+        let budget = Budget { starts: 1, cqes: 2, ..Budget::NORMAL };
+        worker.clock.arm(None, true, budget)?;
+        let control = &mut worker.clock.control;
+        // three immediate polls, both control registrations and one duplex
+        // start must still leave exactly two completions for this turn.
+        control.count = 3;
+        for (i, cmd) in control.polls[..3].iter_mut().rev().enumerate() {
+            *cmd = Interest {
+                tag: POLL_CANCEL + 1 + i as u64,
+                fd: socket.as_raw_fd(),
+                mask: libc::POLLOUT as u32,
+                msg: 0,
+            };
+        }
+        assert!(pool.turn(control, budget.starts)?.is_none());
+        assert_eq!((control.count, control.armed, control.probe.taken), (0, 3, 2));
+        assert_eq!(control.events().len(), 2);
+        assert_eq!(control.events[0].tag, POLL_CANCEL + 1);
+        assert_eq!(control.events[1].tag, POLL_CANCEL + 2);
+        assert!(pool.has_backlog(0) && !pool.has_backlog(1));
+
+        // the third poll survives a budget exit and a fresh accounting epoch.
+        worker.clock.arm(None, true, budget)?;
+        let control = &mut worker.clock.control;
+        control.prepare(&mut pool.streams, None);
+        pool.turn(control, 0)?;
+        assert_eq!(control.events().len(), 1);
+        assert_eq!(control.events[0].tag, POLL_CANCEL + 3);
+        assert_eq!(control.probe.taken, 1);
+
+        // both clients have sent FIN. hold back the next start and prove
+        // only the oldest admission can have a completion on the ring.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        worker
+            .clock
+            .arm(Some(deadline), false, Budget { cqes: 1, ..budget })?;
+        let control = &mut worker.clock.control;
+        control.prepare(&mut pool.streams, None);
+        pool.turn(control, 0)?;
+        assert_eq!(control.probe.taken, 1);
+        assert_eq!(pool.progress(first)?.completions, 1);
+        assert_eq!(pool.progress(last)?.completions, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn idle_first_wave_cannot_park_before_later_starts() -> io::Result<()> {
+    for index in [0, 1, 3] {
+        let n = Budget::NORMAL.starts;
+        let mut runtime = Runtime::for_worker(n + 2, index, 4)?;
+        runtime.block_on(time::timeout(Duration::from_millis(500), async {
+            let mut idle = Vec::new();
+            let mut peers = Vec::new();
+            for _ in 0..=n {
+                let (client, down) = pair()?;
+                let (server, up) = pair()?;
+                peers.push((client, server));
+                let mut request = Box::pin(relay(down, up));
+                // admit everything in the same root poll, before the first turn.
+                assert!(futures::poll!(&mut request).is_pending());
+                idle.push(request);
+            }
+            // dropping a queued request must retain its slot until it drains.
+            drop(idle.pop());
+            let local = current();
+            assert!(local.pool.borrow().has_backlog(n));
+            assert_eq!(local.handle.pressure().reserved, n + 1);
+
+            let (client, down) = pair()?;
+            let (server, up) = pair()?;
+            client.shutdown(Shutdown::Write)?;
+            server.shutdown(Shutdown::Write)?;
+            relay(down, up).await?;
+            // the first wave is still idle. both later slots must be reusable.
+            let _a = local.handle.clone().reserve().await?;
+            let _b = local.handle.clone().reserve().await?;
+            assert!(!local.pool.borrow().has_backlog(0));
+            Ok::<_, io::Error>(())
+        }))???;
+    }
+    Ok(())
+}

@@ -300,12 +300,6 @@ impl Clock {
     }
 }
 
-pub fn urgent(deadline: Option<Instant>) -> bool {
-    deadline.is_some_and(|t| {
-        t.saturating_duration_since(Instant::now()) <= Duration::from_millis(2)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::super::net::UdpSocket;

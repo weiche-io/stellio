@@ -283,11 +283,18 @@ struct Budget {
 }
 
 impl Budget {
-    const NORMAL: Self = Self { tasks: 64, starts: 16, cqes: 128, events: 16 };
+    const NORMAL: Self = Self { tasks: 64, starts: 8, cqes: 128, events: 16 };
     const URGENT: Self = Self { tasks: 8, starts: 4, cqes: 24, events: 8 };
 
+    fn urgent(next: Option<Instant>) -> bool {
+        next.is_some_and(|t| {
+            t.saturating_duration_since(Instant::now())
+                <= std::time::Duration::from_millis(2)
+        })
+    }
+
     fn for_deadline(next: Option<Instant>) -> Self {
-        if notify::urgent(next) { Self::URGENT } else { Self::NORMAL }
+        if Self::urgent(next) { Self::URGENT } else { Self::NORMAL }
     }
 }
 
@@ -320,7 +327,7 @@ impl Worker {
             local.expire();
             for polls in 0..Budget::NORMAL.tasks {
                 // head back to the kernel sooner when a deadline is close.
-                if polls == Budget::URGENT.tasks && notify::urgent(local.next_deadline())
+                if polls == Budget::URGENT.tasks && Budget::urgent(local.next_deadline())
                 {
                     break;
                 }
