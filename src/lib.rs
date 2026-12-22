@@ -49,7 +49,8 @@
 //!
 //! [Runtime::new] prefers [Driver::Multishot] and falls back to [Driver::Splice]
 //! if setup fails. [Runtime::with_capacity] sets the concurrent relay limit.
-//! [Runtime::for_worker] distributes [drivers](Driver) across worker threads.
+//! [Runtime::builder] lets each worker [prefer](Builder::prefer) a driver
+//! or [require](Builder::driver) it without fallback.
 //! inspect the current driver and load with [Handle::pressure], and the reason
 //! for a fallback with [Handle::setup_error].
 //!
@@ -79,8 +80,8 @@ use std::io;
 pub use self::driver::Driver;
 pub use self::multishot::BufferStats;
 pub use self::runtime::{
-    Admission, Handle, JoinError, Pressure, RelayPermit, Runtime, RuntimeState, Task,
-    relay, spawn, time, yield_now,
+    Admission, Builder, Handle, JoinError, Pressure, RelayPermit, Runtime, RuntimeState,
+    Task, relay, spawn, time, yield_now,
 };
 
 /// return `true` when `error` represents an expected TCP peer close during I/O

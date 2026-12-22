@@ -21,8 +21,8 @@ impl Drop for OnDrop {
 
 #[test]
 fn failed_control_poll_retires_the_worker_before_returning() -> io::Result<()> {
-    for index in [0, 1, 3] {
-        let mut runtime = Runtime::for_worker(3, index, 4)?;
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        let mut runtime = Runtime::builder().capacity(3).prefer(driver).build()?;
         let handle = runtime.handle();
         let external = handle.try_reserve().unwrap();
         let (_client, down) = pair()?;
@@ -67,7 +67,7 @@ fn failed_control_poll_retires_the_worker_before_returning() -> io::Result<()> {
 
 #[test]
 fn shutdown_stops_admission_before_cancelling_tasks() -> io::Result<()> {
-    let mut runtime = Runtime::for_worker(1, 3, 4)?;
+    let mut runtime = Runtime::builder().capacity(1).driver(Driver::Splice).build()?;
     let handle = runtime.handle();
     // a user error belongs to the root and leaves the driver usable.
     let result = runtime.block_on(async { Err::<(), _>(io::ErrorKind::Other) })?;
@@ -101,7 +101,7 @@ fn panicking_destructor_cannot_leave_a_worker_draining() -> io::Result<()> {
         }
     }
 
-    let mut runtime = Runtime::for_worker(1, 3, 4)?;
+    let mut runtime = Runtime::builder().capacity(1).driver(Driver::Splice).build()?;
     let handle = runtime.handle();
     runtime.block_on(async {
         let guard = PanicOnDrop;
@@ -120,8 +120,8 @@ fn panicking_destructor_cannot_leave_a_worker_draining() -> io::Result<()> {
 fn stale_cancellation_cannot_shut_down_a_reused_slot() -> io::Result<()> {
     use std::io::Write;
 
-    for index in [0, 1, 3] {
-        let mut runtime = Runtime::for_worker(1, index, 4)?;
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        let mut runtime = Runtime::builder().capacity(1).prefer(driver).build()?;
         let handle = runtime.handle();
         runtime.block_on(time::timeout(Duration::from_secs(2), async {
             let (client, down) = pair()?;
@@ -160,8 +160,8 @@ fn stale_cancellation_cannot_shut_down_a_reused_slot() -> io::Result<()> {
 
 #[test]
 fn ready_sockets_share_one_delivery_and_leave_no_stale_events() -> io::Result<()> {
-    for index in [0, 1, 3] {
-        let mut runtime = Runtime::for_worker(1, index, 4)?;
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        let mut runtime = Runtime::builder().capacity(1).prefer(driver).build()?;
         let socket = Rc::new(std::net::UdpSocket::bind("[::1]:0")?);
         for count in [16, 1] {
             runtime.block_on(async {
@@ -187,8 +187,8 @@ fn ready_sockets_share_one_delivery_and_leave_no_stale_events() -> io::Result<()
 
 #[test]
 fn socket_cancellation_and_datagrams_share_the_batch() -> io::Result<()> {
-    for index in [0, 1, 3] {
-        let mut runtime = Runtime::for_worker(1, index, 4)?;
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        let mut runtime = Runtime::builder().capacity(1).prefer(driver).build()?;
         let handle = runtime.handle();
         runtime.block_on(time::timeout(Duration::from_secs(2), async {
             let socket = Rc::new(std::net::UdpSocket::bind("[::1]:0")?);
@@ -232,7 +232,7 @@ fn starts_and_polls_have_independent_quotas() -> io::Result<()> {
     use super::super::{Interest, POLL_CANCEL};
     use std::os::fd::AsRawFd;
 
-    for index in [0, 1, 3] {
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
         let socket = std::net::UdpSocket::bind("[::1]:0")?;
         let (client, down) = pair()?;
         let (_b, up) = pair()?;
@@ -240,7 +240,7 @@ fn starts_and_polls_have_independent_quotas() -> io::Result<()> {
         let (_d, up2) = pair()?;
         client.shutdown(Shutdown::Write)?;
         second.shutdown(Shutdown::Write)?;
-        let mut runtime = Runtime::for_worker(2, index, 4)?;
+        let mut runtime = Runtime::builder().capacity(2).prefer(driver).build()?;
         let worker = runtime.worker.as_mut().unwrap();
         let mut pool = worker.local.pool.borrow_mut();
         let first = pool.admit(1, [down, up])?;
@@ -299,9 +299,9 @@ fn starts_and_polls_have_independent_quotas() -> io::Result<()> {
 
 #[test]
 fn idle_first_wave_cannot_park_before_later_starts() -> io::Result<()> {
-    for index in [0, 1, 3] {
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
         let n = Budget::NORMAL.starts;
-        let mut runtime = Runtime::for_worker(n + 2, index, 4)?;
+        let mut runtime = Runtime::builder().capacity(n + 2).prefer(driver).build()?;
         runtime.block_on(time::timeout(Duration::from_millis(500), async {
             let mut idle = Vec::new();
             let mut peers = Vec::new();

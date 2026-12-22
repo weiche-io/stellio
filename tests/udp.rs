@@ -2,6 +2,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
+use stellio::Driver;
 
 use stellio::net::UdpSocket;
 use stellio::time::timeout;
@@ -13,10 +14,9 @@ const SHORT: Duration = Duration::from_millis(4);
 
 #[test]
 fn receive_and_recycle() -> io::Result<()> {
-    for index in [0, 1, 3] {
-        Runtime::for_worker(1, index, 4)?.block_on(timeout(
-            Duration::from_secs(5),
-            async {
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        Runtime::builder().capacity(1).prefer(driver).build()?.block_on(
+            timeout(Duration::from_secs(5), async {
                 eprintln!("udp driver {:?}", Handle::current().pressure().driver);
                 for ip in [V4, V6] {
                     let server = UdpSocket::bind("[::]:0".parse().unwrap())?;
@@ -57,8 +57,8 @@ fn receive_and_recycle() -> io::Result<()> {
                     assert_eq!(burst[0].payload(), b"first");
                 }
                 Ok::<_, io::Error>(())
-            },
-        ))???;
+            }),
+        )???;
     }
     Ok(())
 }
@@ -218,8 +218,8 @@ fn protocol_socket_keeps_its_guard() -> io::Result<()> {
 #[test]
 fn simultaneous_listeners_and_worker_drop() -> io::Result<()> {
     use futures::future::try_join_all;
-    for index in [0, 1, 3] {
-        let mut worker = Runtime::for_worker(1, index, 4)?;
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        let mut worker = Runtime::builder().capacity(1).prefer(driver).build()?;
         eprintln!("udp teardown on {:?}", worker.handle().pressure().driver);
         let (mut servers, retained) =
             worker.block_on(timeout(Duration::from_secs(5), async {

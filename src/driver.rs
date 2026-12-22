@@ -9,7 +9,7 @@ use super::{
     splice::Splice, user::User,
 };
 
-/// the TCP relay driver selected at worker startup. inspect [super::Pressure::driver]
+/// the TCP relay driver selected at worker startup. inspect [super::Handle::driver]
 /// to see which one is running after any fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Driver {
@@ -48,13 +48,6 @@ pub trait Backend {
 }
 
 impl Driver {
-    fn preferred(index: usize) -> Self {
-        use Driver::*;
-        // standalone runtimes use the first worker's preference.
-        const CYCLE: [Driver; 4] = [Multishot, BpfSplice, Multishot, Splice];
-        CYCLE[index % CYCLE.len()]
-    }
-
     fn open(self, capacity: usize) -> io::Result<Box<dyn Backend>> {
         Ok(match self {
             Self::Splice => Box::new(Splice::<User>::new(capacity)?),
@@ -70,16 +63,15 @@ pub struct Selected {
     pub setup_error: Option<io::Error>,
 }
 
-pub fn open(capacity: usize, index: usize) -> io::Result<Selected> {
+pub fn open(capacity: usize, preferred: Driver, fallback: bool) -> io::Result<Selected> {
     // the shared tag and group tables have exactly MAX_RELAYS slots.
     if !(1..=MAX_RELAYS).contains(&capacity) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let preferred = Driver::preferred(index);
     let (driver, backend, setup_error) = match preferred.open(capacity) {
         Ok(backend) => (preferred, backend, None),
         // only startup can fall back. a live ring owns outstanding requests.
-        Err(error) if preferred != Driver::Splice => {
+        Err(error) if fallback && preferred != Driver::Splice => {
             (Driver::Splice, Driver::Splice.open(capacity)?, Some(error))
         }
         Err(error) => return Err(error),

@@ -2,6 +2,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, TcpStream};
 use std::time::Duration;
+use stellio::Driver;
 
 use stellio::time::{sleep, timeout};
 use stellio::{Runtime, relay, spawn, yield_now};
@@ -43,7 +44,7 @@ impl Pair {
 
 #[test]
 fn cancelling_the_awakened_head_passes_its_slot_to_the_next_relay() -> io::Result<()> {
-    let mut worker = Runtime::for_worker(1, 3, 4)?;
+    let mut worker = Runtime::builder().capacity(1).driver(Driver::Splice).build()?;
     let handle = worker.handle();
     let held = handle.try_reserve().unwrap();
     let first = Pair::new()?;
@@ -73,7 +74,7 @@ fn cancelling_the_awakened_head_passes_its_slot_to_the_next_relay() -> io::Resul
 
 #[test]
 fn shutdown_returns_assigned_slots_but_keeps_external_reservations() -> io::Result<()> {
-    let mut worker = Runtime::for_worker(3, 3, 4)?;
+    let mut worker = Runtime::builder().capacity(3).driver(Driver::Splice).build()?;
     let handle = worker.handle();
     let remote = handle.try_reserve().unwrap();
     let held = handle.try_reserve().unwrap();
@@ -104,7 +105,7 @@ fn shutdown_returns_assigned_slots_but_keeps_external_reservations() -> io::Resu
 #[test]
 fn borrowed_io_reports_shutdown_when_polled_again() -> io::Result<()> {
     use futures::FutureExt;
-    let mut worker = Runtime::for_worker(1, 3, 4)?;
+    let mut worker = Runtime::builder().capacity(1).driver(Driver::Splice).build()?;
     let active = Pair::new()?;
     let first = Pair::new()?;
     let second = Pair::new()?;
@@ -140,8 +141,8 @@ fn stopping_observations_leaves_the_admitted_relay_running() -> io::Result<()> {
     use std::cell::Cell;
     use stellio::net::TcpStream;
 
-    for index in [0, 1, 3] {
-        let mut worker = Runtime::for_worker(1, index, 4)?;
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        let mut worker = Runtime::builder().capacity(1).prefer(driver).build()?;
         let handle = worker.handle();
         let pair = Pair::new()?;
         let permit = handle.try_reserve().unwrap();
@@ -179,8 +180,8 @@ fn stopping_observations_leaves_the_admitted_relay_running() -> io::Result<()> {
 fn a_foreign_permit_cannot_spend_another_workers_slot() -> io::Result<()> {
     use stellio::net::TcpStream;
 
-    let owner = Runtime::for_worker(1, 3, 4)?;
-    let mut other = Runtime::for_worker(1, 3, 4)?;
+    let owner = Runtime::builder().capacity(1).driver(Driver::Splice).build()?;
+    let mut other = Runtime::builder().capacity(1).driver(Driver::Splice).build()?;
     let permit = owner.handle().try_reserve().unwrap();
     let pair = Pair::filled(9)?;
     let relay =
@@ -195,8 +196,8 @@ fn a_foreign_permit_cannot_spend_another_workers_slot() -> io::Result<()> {
 
 #[test]
 fn a_reset_releases_the_only_slot_without_retiring_the_ring() -> io::Result<()> {
-    for index in [0, 1, 3] {
-        let mut worker = Runtime::for_worker(1, index, 4)?;
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        let mut worker = Runtime::builder().capacity(1).prefer(driver).build()?;
         let failed = Pair::new()?;
         // reset the client while the other direction still waits for input.
         socket2::SockRef::from(&failed.client).set_linger(Some(Duration::ZERO))?;
@@ -220,38 +221,41 @@ fn a_reset_releases_the_only_slot_without_retiring_the_ring() -> io::Result<()> 
 fn startup_reports_the_selected_driver_and_any_fallback() -> io::Result<()> {
     use stellio::Driver::{BpfSplice, Multishot, Splice};
 
-    let check = |worker: Runtime, preferred| {
+    let default = Runtime::with_capacity(1)?.handle();
+    // standalone startup uses multishot when the kernel accepts it.
+    assert_eq!(
+        default.pressure().driver,
+        if default.setup_error().is_some() { Splice } else { Multishot }
+    );
+    for driver in [Multishot, BpfSplice, Splice] {
+        let builder = Runtime::builder().capacity(1);
+        let worker = builder.prefer(driver).build()?;
         let handle = worker.handle();
-        let pressure = handle.pressure();
-        // admission and pressure must describe the ring that actually opened.
-        assert_eq!(pressure.fallback, handle.setup_error().is_some());
-        if pressure.fallback {
-            // the portable driver has no further fallback.
-            assert_ne!(preferred, Splice);
-            assert_eq!(pressure.driver, Splice);
-        } else {
-            assert_eq!(pressure.driver, preferred);
+        // a strict request must never silently open a different ring.
+        match builder.driver(driver).build() {
+            Ok(strict) => {
+                assert_eq!(strict.handle().pressure().driver, driver);
+                assert!(strict.handle().setup_error().is_none());
+            }
+            Err(_) => assert_ne!(driver, Splice),
         }
-    };
-    check(Runtime::with_capacity(1)?, Multishot);
-    check(Runtime::for_worker(1, 0, 1)?, Multishot);
-    // cover the second multishot worker and the start of the next cycle.
-    for (index, preferred) in
-        [Multishot, BpfSplice, Multishot, Splice, Multishot, BpfSplice]
-            .into_iter()
-            .enumerate()
-    {
-        check(Runtime::for_worker(1, index, 6)?, preferred);
+        let actual = if handle.setup_error().is_some() { Splice } else { driver };
+        assert_eq!(handle.pressure().driver, actual);
+    }
+    // reject invalid sizes before attempting either ring.
+    for capacity in [0, stellio::MAX_RELAYS + 1] {
+        let error = Runtime::builder().capacity(capacity).build().err().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
     Ok(())
 }
 
 pub fn exercise() -> io::Result<()> {
-    for index in [0, 1, 3] {
-        let mut worker = Runtime::for_worker(2, index, 4)?;
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        let mut worker = Runtime::builder().capacity(2).prefer(driver).build()?;
         let handle = worker.handle();
         eprintln!(
-            "worker {index} {:?} setup {:?}",
+            "preferred {driver:?} actual {:?} setup {:?}",
             handle.pressure().driver,
             handle.setup_error()
         );

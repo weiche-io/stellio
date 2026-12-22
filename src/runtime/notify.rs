@@ -312,7 +312,10 @@ mod tests {
     #[test]
     fn timer_failure_stops_both_normal_turns_and_udp_drain() -> io::Result<()> {
         for draining in [false, true] {
-            let mut runtime = Runtime::for_worker(1, 3, 4)?;
+            let mut runtime = Runtime::builder()
+                .capacity(1)
+                .driver(super::super::Driver::Splice)
+                .build()?;
             let handle = runtime.handle();
             let mut receiver = runtime.block_on(async {
                 let mut listener =

@@ -4,6 +4,7 @@ use std::io;
 use std::rc::Rc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
+use stellio::Driver;
 
 use stellio::time::{sleep, sleep_until, timeout};
 use stellio::{Runtime, spawn, yield_now};
@@ -229,33 +230,37 @@ fn a_permit_stays_charged_until_the_cancelled_slot_drains() -> io::Result<()> {
 
 #[test]
 fn submitted_socket_polls_progress_with_a_busy_ready_queue() -> io::Result<()> {
-    for index in [0, 1, 3] {
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
         let listener = stellio::net::TcpListener::bind("[::1]:0".parse().unwrap())?;
-        Runtime::for_worker(1, index, 4)?.block_on(async {
-            let mut accept = Box::pin(listener.accept());
-            // arm the socket before introducing a continuously runnable task.
-            assert!(futures::poll!(&mut accept).is_pending());
-            sleep(Duration::from_millis(2)).await;
-            let busy = spawn(async {
-                loop {
-                    yield_now().await;
-                }
-            });
-            timeout(Duration::from_secs(1), async {
-                // cross an empty ring turn before producing the deferred CQE.
-                for _ in 0..128 {
-                    yield_now().await;
-                }
-                let _peer = std::net::TcpStream::connect(listener.local_addr()?)?;
-                accept.await?;
+        Runtime::builder()
+            .capacity(1)
+            .prefer(driver)
+            .build()?
+            .block_on(async {
+                let mut accept = Box::pin(listener.accept());
+                // arm the socket before introducing a continuously runnable task.
+                assert!(futures::poll!(&mut accept).is_pending());
+                sleep(Duration::from_millis(2)).await;
+                let busy = spawn(async {
+                    loop {
+                        yield_now().await;
+                    }
+                });
+                timeout(Duration::from_secs(1), async {
+                    // cross an empty ring turn before producing the deferred CQE.
+                    for _ in 0..128 {
+                        yield_now().await;
+                    }
+                    let _peer = std::net::TcpStream::connect(listener.local_addr()?)?;
+                    accept.await?;
+                    Ok::<_, io::Error>(())
+                })
+                .await??;
+                busy.abort();
+                // the next turn can park for a deadline again.
+                sleep(Duration::from_millis(1)).await;
                 Ok::<_, io::Error>(())
-            })
-            .await??;
-            busy.abort();
-            // the next turn can park for a deadline again.
-            sleep(Duration::from_millis(1)).await;
-            Ok::<_, io::Error>(())
-        })??;
+            })??;
     }
     Ok(())
 }

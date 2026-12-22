@@ -27,7 +27,7 @@ use std::time::Instant;
 use self::notify::{Clock, Ready};
 use self::relay::Completion;
 use self::task::Tasks;
-use super::{Control, MAX_RELAYS, UDP_TAG, driver, pool::Pool};
+use super::{Control, Driver, MAX_RELAYS, UDP_TAG, driver, pool::Pool};
 
 thread_local! {
     static CURRENT: RefCell<Weak<Local>> = const { RefCell::new(Weak::new()) };
@@ -141,34 +141,40 @@ impl Drop for Runtime {
     }
 }
 
-impl Runtime {
-    /// create a runtime with the default relay capacity ([MAX_RELAYS]).
-    /// prefers [super::Driver::Multishot] and falls back to [super::Driver::Splice] if
-    /// BPF `io_uring` ops are unavailable.
-    pub fn new() -> io::Result<Self> {
-        Self::with_capacity(MAX_RELAYS)
+/// startup policy for one worker. obtain it with [Runtime::builder].
+#[derive(Clone, Copy, Debug)]
+pub struct Builder {
+    capacity: usize,
+    driver: Driver,
+    fallback: bool,
+}
+
+impl Builder {
+    /// set the maximum number of simultaneous relays, from one to [MAX_RELAYS].
+    pub fn capacity(mut self, capacity: usize) -> Self {
+        self.capacity = capacity;
+        self
     }
 
-    /// create a runtime with a custom maximum number of concurrent relays.
-    /// `capacity` must be between one and [MAX_RELAYS], inclusive.
-    pub fn with_capacity(capacity: usize) -> io::Result<Self> {
-        Self::for_worker(capacity, 0, 1)
+    /// try this driver first, falling back to [Driver::Splice] on setup failure.
+    pub fn prefer(mut self, driver: Driver) -> Self {
+        self.driver = driver;
+        self.fallback = true;
+        self
     }
 
-    /// create a runtime as worker `index` in a pool of `workers`, spreading
-    /// backend drivers across workers at startup.
-    ///
-    /// call this once on each worker thread with a zero-based index less than
-    /// `workers`. the caller creates the threads. each worker has its own
-    /// `capacity` as in [Self::with_capacity].
-    pub fn for_worker(capacity: usize, index: usize, workers: usize) -> io::Result<Self> {
-        // an out-of-range index would publish a role for the wrong slot.
-        if index >= workers {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        let selected = driver::open(capacity, index)?;
-        let handle = Handle::new(capacity, selected.driver, selected.setup_error);
-        let pool = Pool::new(capacity, selected.backend);
+    /// require this driver. return its setup error instead of falling back.
+    pub fn driver(mut self, driver: Driver) -> Self {
+        self.driver = driver;
+        self.fallback = false;
+        self
+    }
+
+    /// open the worker on the calling thread.
+    pub fn build(self) -> io::Result<Runtime> {
+        let selected = driver::open(self.capacity, self.driver, self.fallback)?;
+        let handle = Handle::new(self.capacity, selected.driver, selected.setup_error);
+        let pool = Pool::new(self.capacity, selected.backend);
         let ready = Ready::new()?;
         let clock = Clock::new(&ready)?;
         let local = Rc::new(Local {
@@ -186,7 +192,28 @@ impl Runtime {
             clock,
             monitor: pressure::Monitor::default(),
         };
-        Ok(Self { handle, worker: Some(worker) })
+        Ok(Runtime { handle, worker: Some(worker) })
+    }
+}
+
+impl Runtime {
+    /// prefer [Driver::Multishot] with a [Driver::Splice] fallback and [MAX_RELAYS] slots.
+    pub fn builder() -> Builder {
+        Builder {
+            capacity: MAX_RELAYS,
+            driver: Driver::Multishot,
+            fallback: true,
+        }
+    }
+
+    /// open a worker with the default policy.
+    pub fn new() -> io::Result<Self> {
+        Self::builder().build()
+    }
+
+    /// open a worker with the default driver policy and a custom capacity.
+    pub fn with_capacity(capacity: usize) -> io::Result<Self> {
+        Self::builder().capacity(capacity).build()
     }
 
     /// return a shareable handle to this runtime for cross-thread slot
