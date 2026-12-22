@@ -1,15 +1,14 @@
 //! one reservation ledger shared by all handles to a runtime. a reservation covers
 //! handoff, upstream setup and kernel drain. telemetry never changes its hard limit.
 use super::{super::Driver, pressure::Sample};
-use std::collections::BTreeMap;
+use asyncband::semaphore::Semaphore;
 use std::sync::{
     Arc, Mutex,
     atomic::{
         AtomicUsize,
-        Ordering::{AcqRel, Acquire, Relaxed},
+        Ordering::{Acquire, Relaxed, Release},
     },
 };
-use std::task::Waker;
 
 /// reserve TCP relay slots and inspect a [runtime](super::Runtime) from any thread.
 ///
@@ -22,16 +21,12 @@ struct State {
     capacity: usize,
     driver: Driver,
     setup_error: Option<std::io::Error>,
-    // the low half counts both reservations and unreaped physical slots.
-    ledger: AtomicUsize,
+    slots: Semaphore,
+    limit: AtomicUsize,
     running: AtomicUsize,
-    waiting: Mutex<BTreeMap<u64, Waker>>,
     // outside the reservation path. publish one consistent snapshot per window.
     sample: Mutex<Sample>,
 }
-
-const SHIFT: u32 = usize::BITS / 2;
-const MASK: usize = (1 << SHIFT) - 1;
 
 /// advisory load and ring telemetry snapshot from [Handle::pressure].
 /// only a successful reservation from [Handle::try_reserve] guarantees a slot.
@@ -43,7 +38,7 @@ pub struct Pressure {
     pub capacity: usize,
     /// current admission ceiling. zero after runtime drop.
     pub limit: usize,
-    /// all outstanding permits, including running and draining relays.
+    /// slots assigned to waiters, held by callers, running or draining.
     pub reserved: usize,
     /// active relays awaiting their final completion.
     pub running: usize,
@@ -103,8 +98,7 @@ impl RelayPermit {
 
 impl Drop for RelayPermit {
     fn drop(&mut self) {
-        self.owner.0.ledger.fetch_sub(1, AcqRel);
-        self.owner.notify();
+        self.owner.0.slots.release(1);
     }
 }
 
@@ -127,21 +121,38 @@ impl Handle {
             capacity,
             driver,
             setup_error,
-            ledger: AtomicUsize::new(capacity << SHIFT),
+            slots: Semaphore::new(capacity),
+            limit: capacity.into(),
             running: 0.into(),
-            waiting: Mutex::default(),
             sample: Mutex::default(),
         }))
     }
 
     /// reserve one relay slot without waiting.
-    /// returns `None` if the runtime is at capacity or has been dropped.
+    /// returns `None` if all slots are reserved or the runtime has been dropped.
+    /// a slot assigned to a queued relay is already reserved before it wakes.
+    #[inline]
     pub fn try_reserve(&self) -> Option<RelayPermit> {
-        self.0
-            .ledger
-            .try_update(AcqRel, Acquire, |v| ((v & MASK) < (v >> SHIFT)).then_some(v + 1))
-            .ok()
-            .map(|_| RelayPermit { owner: self.clone(), guard: None })
+        // probes through a stale handle must not inflate the draining count.
+        if self.0.limit.load(Acquire) == 0 {
+            return None;
+        }
+        let slot = self.0.slots.try_acquire(1)?;
+        // shutdown may have raced the acquisition of a newly returned slot.
+        if self.0.limit.load(Acquire) == 0 {
+            return None;
+        }
+        // the handle keeps the semaphore alive. transfer the release to
+        // RelayPermit without a second Arc for an owned semaphore guard.
+        slot.forget();
+        Some(RelayPermit { owner: self.clone(), guard: None })
+    }
+
+    // only the issuer waits. dropping the acquire future returns even a
+    // slot assigned by a remote thread just before cancellation.
+    pub(super) async fn reserve(self) -> RelayPermit {
+        self.0.slots.acquire(1).await.forget();
+        RelayPermit { owner: self, guard: None }
     }
 
     /// initial setup failure when the runtime had to fall back to [Driver::Splice].
@@ -152,13 +163,12 @@ impl Handle {
     /// read an advisory load and telemetry snapshot for this runtime.
     pub fn pressure(&self) -> Pressure {
         let s = &self.0;
-        let ledger = s.ledger.load(Acquire);
         let sample = *s.sample.lock().unwrap();
         let fresh = sample.fresh();
         Pressure {
             capacity: s.capacity,
-            limit: ledger >> SHIFT,
-            reserved: ledger & MASK,
+            limit: s.limit.load(Acquire),
+            reserved: s.capacity - s.slots.available_permits(),
             running: s.running.load(Relaxed),
             ready: fresh.then_some(sample.ready),
             delay_us: fresh.then_some(sample.delay_us),
@@ -185,44 +195,8 @@ impl Handle {
     }
 
     pub(super) fn close(&self) {
-        self.0.ledger.fetch_and(MASK, AcqRel);
-    }
-
-    // plain relay() retains FIFO waiting. locking across the failed CAS and
-    // registration prevents a dropped remote permit from losing the wakeup.
-    pub(super) fn poll(&self, id: u64, waker: &Waker) -> Option<RelayPermit> {
-        let mut queue = self.0.waiting.lock().unwrap();
-        if queue.first_key_value().is_none_or(|(&first, _)| first >= id)
-            && let Some(permit) = self.try_reserve()
-        {
-            queue.remove(&id);
-            drop(queue);
-            self.notify();
-            Some(permit)
-        } else {
-            queue.insert(id, waker.clone());
-            None
-        }
-    }
-
-    pub(super) fn cancel(&self, id: u64) {
-        let removed = self.0.waiting.lock().unwrap().remove(&id);
-        if removed.is_some() {
-            self.notify();
-        }
-    }
-
-    fn notify(&self) {
-        let next = self
-            .0
-            .waiting
-            .lock()
-            .unwrap()
-            .first_key_value()
-            .map(|(_, w)| w.clone());
-        if let Some(waker) = next {
-            waker.wake();
-        }
+        // keep outstanding permits visible to pressure until their owners drop.
+        self.0.limit.store(0, Release);
     }
 
     pub(super) fn capacity(&self) -> usize {

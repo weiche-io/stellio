@@ -5,7 +5,7 @@ use std::task::{Poll, Waker};
 use std::{cell::Cell, future::poll_fn, pin::pin, time::Duration};
 
 use super::super::{Driver, RelayProgress, RelayStats};
-use super::{Local, RelayPermit, current};
+use super::{Handle, Local, RelayPermit, current};
 use std::io::Result;
 
 /// backend driver and active relay count recorded when a relay is admitted.
@@ -62,7 +62,7 @@ impl Drop for Request {
                 Some(_) => {
                     relays.remove(&self.id);
                 }
-                None => owner.handle.cancel(self.id),
+                None => {}
             }
         }
     }
@@ -72,13 +72,14 @@ impl Drop for Request {
 /// waits in FIFO order if the ring is at capacity. cancelling an active relay
 /// shuts down both sockets. do not perform concurrent I/O on these streams.
 pub async fn relay(client: TcpStream, upstream: TcpStream) -> Result<RelayStats> {
-    run(client, upstream, None, &Cell::new(None), |_| {}).await
+    let permit = Handle::current().reserve().await;
+    run(client, upstream, permit, &Cell::new(None), |_| {}).await
 }
 
 /// poll the same owned relay before every observation. a completed relay may
 /// already have given its slot to another future, so never inspect it on ready.
 async fn observe(
-    permit: Option<RelayPermit>,
+    permit: RelayPermit,
     client: TcpStream,
     upstream: TcpStream,
     period: Duration,
@@ -115,14 +116,8 @@ impl RelayPermit {
         client: super::super::net::TcpStream,
         upstream: super::super::net::TcpStream,
     ) -> Result<RelayStats> {
-        run(
-            client.into_std()?,
-            upstream.into_std()?,
-            Some(self),
-            &Cell::new(None),
-            |_| {},
-        )
-        .await
+        run(client.into_std()?, upstream.into_std()?, self, &Cell::new(None), |_| {})
+            .await
     }
 
     /// consume this permit to relay `client` and `upstream` while periodically
@@ -139,7 +134,7 @@ impl RelayPermit {
         on_progress: impl FnMut(RelayProgress) -> bool,
     ) -> Result<RelayStats> {
         observe(
-            Some(self),
+            self,
             client.into_std()?,
             upstream.into_std()?,
             period,
@@ -153,33 +148,23 @@ impl RelayPermit {
 async fn run(
     client: TcpStream,
     upstream: TcpStream,
-    mut reserved: Option<RelayPermit>,
+    permit: RelayPermit,
     slot: &Cell<Option<usize>>,
     on_admit: impl FnOnce(Admission),
 ) -> Result<RelayStats> {
     let request = {
         let local = current();
+        // handle identity protects the destination's physical slot budget.
+        if !permit.belongs_to(&local.handle) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         Request { id: local.id(), owner: Rc::downgrade(&local) }
     };
     let id = request.id;
-    let mut sockets = Some((client, upstream, on_admit));
+    let mut sockets = Some((client, upstream, permit, on_admit));
     poll_fn(|cx| {
         let local = request.owner.upgrade().expect("relay outlived its worker");
-        if sockets.is_some() {
-            let permit = if let Some(permit) = reserved.take() {
-                // handle identity protects the destination's physical slot budget.
-                if !permit.belongs_to(&local.handle) {
-                    return Poll::Ready(Err(std::io::Error::from(
-                        std::io::ErrorKind::InvalidInput,
-                    )));
-                }
-                permit
-            } else if let Some(permit) = local.handle.poll(id, cx.waker()) {
-                permit
-            } else {
-                return Poll::Pending;
-            };
-            let (client, upstream, on_admit) = sockets.take().unwrap();
+        if let Some((client, upstream, permit, on_admit)) = sockets.take() {
             let mut ring = local.pool.borrow_mut();
             let driver = ring.driver;
             slot.set(Some(ring.admit(id, client, upstream)?));
@@ -198,6 +183,7 @@ async fn run(
                 },
             );
             on_admit(choice);
+            return Poll::Pending;
         }
         let mut relays = local.relays.borrow_mut();
         let entry = relays.get_mut(&id).unwrap();
