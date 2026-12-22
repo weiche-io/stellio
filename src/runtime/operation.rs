@@ -1,0 +1,196 @@
+//! one-shot socket commands share the worker ring and cancellation protocol.
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::pin::Pin;
+use std::rc::{Rc, Weak};
+use std::task::{Context, Poll, Waker};
+
+use super::super::{Control, Event, Interest, POLL_CANCEL, uring};
+use super::{Local, RelayPermit, current, request::Request};
+
+pub struct Entry {
+    socket: Rc<dyn AsRawFd>,
+    permit: Option<RelayPermit>,
+    request: Request,
+    submitted: bool,
+    waker: Option<Waker>,
+    result: Option<i32>,
+}
+
+#[derive(Default)]
+pub struct Waits {
+    pending: VecDeque<u64>,
+    live: HashMap<u64, Entry>,
+    armed: usize,
+    draining: bool,
+}
+
+impl Waits {
+    pub fn active(&self) -> bool {
+        self.armed != 0
+    }
+
+    pub fn prepare(&mut self, control: &mut Control) -> bool {
+        let mut n = control.count as usize;
+        while n < control.polls.len() {
+            let Some(tag) = self.pending.pop_front() else { break };
+            // a cancelled command or a racing CQE can retire this tag.
+            let Some(entry) = self.live.get_mut(&tag) else { continue };
+            if entry.result.is_some() {
+                continue;
+            }
+            control.polls[n] = if entry.submitted {
+                Interest { tag, fd: -1, ..Interest::default() }
+            } else {
+                let (mask, msg) = entry.request.args();
+                entry.submitted = true;
+                self.armed += 1;
+                Interest { tag, fd: entry.socket.as_raw_fd(), mask, msg }
+            };
+            n += 1;
+        }
+        control.count = n as u32;
+        !self.pending.is_empty()
+    }
+
+    pub fn stop(&mut self) {
+        self.draining = true;
+        self.pending.clear();
+        for (&tag, entry) in &self.live {
+            if entry.submitted && entry.result.is_none() {
+                self.pending.push_back(tag);
+            }
+        }
+    }
+
+    pub fn quiesce(&mut self, fd: BorrowedFd<'_>) {
+        for (&tag, entry) in &mut self.live {
+            if entry.submitted
+                && entry.result.is_none()
+                && entry.request.opcode() != 0
+                && uring::cancel(&fd, tag).is_err()
+            {
+                // a failed issuer cannot prove the kernel released the payload.
+                std::mem::forget(std::mem::replace(&mut entry.request, Request::Poll(0)));
+            }
+        }
+    }
+
+    pub fn finish(&mut self, event: Event) -> io::Result<(Option<Waker>, Option<Entry>)> {
+        let tag = event.tag;
+        if tag == POLL_CANCEL {
+            // cancellation can race a completed operation. any other failure
+            // risks leaving an abandoned listener open indefinitely.
+            match -event.result {
+                0 | libc::ENOENT | libc::EALREADY => return Ok((None, None)),
+                e => return Err(io::Error::from_raw_os_error(e)),
+            }
+        }
+        let entry = self
+            .live
+            .get_mut(&tag)
+            .ok_or_else(|| io::Error::other("unknown socket completion"))?;
+        if let Request::Accept(fd) = &mut entry.request
+            && event.result >= 0
+        {
+            // the kernel installed a new descriptor even if cancellation lost.
+            *fd = Some(unsafe { OwnedFd::from_raw_fd(event.result) });
+        }
+        entry.result = Some(event.result);
+        self.armed -= 1;
+        if self.draining {
+            return Ok((None, None));
+        }
+        let wake = entry.waker.take();
+        // release arbitrary socket and buffer guards outside the table borrow.
+        let retired = if wake.is_none() { self.live.remove(&tag) } else { None };
+        Ok((wake, retired))
+    }
+}
+
+pub struct Registration {
+    owner: Weak<Local>,
+    tag: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let Some(local) = self.owner.upgrade() else { return };
+        let mut waits = local.waits.borrow_mut();
+        let Some(entry) = waits.live.get_mut(&self.tag) else { return };
+        // keep every address alive even while its SQE remains in the user SQ.
+        if entry.submitted && entry.result.is_none() {
+            entry.waker = None;
+            waits.pending.push_back(self.tag);
+        } else {
+            let retired = waits.live.remove(&self.tag);
+            drop(waits);
+            drop(retired);
+        }
+    }
+}
+
+pub fn wait(socket: Rc<impl AsRawFd + 'static>, events: i16) -> Registration {
+    register(socket, Request::Poll(events as u32), None)
+}
+
+fn register(
+    socket: Rc<dyn AsRawFd>,
+    request: Request,
+    permit: Option<RelayPermit>,
+) -> Registration {
+    let local = current();
+    // reserve the high byte for the opcode and low tags for control events.
+    let id = local
+        .id()
+        .checked_add(POLL_CANCEL + 1)
+        .filter(|id| *id < 1 << 56)
+        .expect("socket tag space exhausted");
+    let tag = id | (request.opcode() as u64) << 56;
+    let mut waits = local.waits.borrow_mut();
+    waits.pending.push_back(tag);
+    waits.live.insert(
+        tag,
+        Entry {
+            socket,
+            permit,
+            request,
+            submitted: false,
+            waker: None,
+            result: None,
+        },
+    );
+    Registration { owner: Rc::downgrade(&local), tag }
+}
+
+pub async fn submit(
+    socket: Rc<dyn AsRawFd>,
+    request: Request,
+    permit: Option<RelayPermit>,
+) -> io::Result<(Request, usize, Option<RelayPermit>)> {
+    let mut registration = register(socket, request, permit);
+    (&mut registration).await?;
+    let local = registration.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+    let entry = local.waits.borrow_mut().live.remove(&registration.tag).unwrap();
+    Ok((entry.request, entry.result.unwrap() as usize, entry.permit))
+}
+
+impl Future for Registration {
+    type Output = io::Result<()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // a borrowed socket can survive shutdown of the issuing worker.
+        let local = self.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut waits = local.waits.borrow_mut();
+        let entry = waits.live.get_mut(&self.tag).unwrap();
+        match entry.result {
+            Some(n) if n < 0 => Poll::Ready(Err(io::Error::from_raw_os_error(-n))),
+            Some(_) => Poll::Ready(Ok(())),
+            None => {
+                entry.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}

@@ -142,31 +142,36 @@ impl Streams {
 }
 
 impl Worker {
-    pub(super) fn drain_udp(&mut self) -> io::Result<()> {
+    pub(super) fn drain(&mut self) -> io::Result<()> {
         let mut pool = self.local.pool.borrow_mut();
-        if pool.streams.armed == 0 {
+        let mut waits = self.local.waits.borrow_mut();
+        if pool.streams.armed == 0 && !waits.active() {
             return Ok(());
         }
         pool.streams.stop();
+        waits.stop();
         // DEFER_TASKRUN can leave the socket reference on the issuer's work
         // list after sync cancel. drive the ring without polling user futures.
         // a missing completion on a failed ring must not hang the destructor.
         let deadline = Instant::now() + Duration::from_secs(1);
-        while pool.streams.armed != 0 {
+        while pool.streams.armed != 0 || waits.active() {
             // report a forced retirement to explicit shutdown callers.
             if Instant::now() >= deadline {
                 return Err(io::ErrorKind::TimedOut.into());
             }
-            let (_, more) = self.clock.control.prepare(&mut pool.streams, None);
+            let (_, more) =
+                self.clock.control.prepare(&mut pool.streams, Some(&mut waits));
             let budget = super::Budget::for_deadline(Some(deadline));
             self.clock.arm(Some(deadline), more, budget)?;
             let control = &mut self.clock.control;
             // shutdown must not start a relay still waiting in the admission FIFO.
             pool.turn(control, 0)?;
-            // ordinary polls retire with the worker. never wake tasks during drain.
+            // collect accepted descriptors without waking tasks during drain.
             for &event in control.events() {
                 if event.tag & UDP_TAG != 0 {
                     pool.streams.completion(event)?;
+                } else {
+                    waits.finish(event)?;
                 }
             }
             self.clock.consume()?;

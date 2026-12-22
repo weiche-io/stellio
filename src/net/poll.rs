@@ -1,5 +1,5 @@
 //! poll-based transports with their own socket setup and send policy.
-use super::super::runtime::readiness::{Registration, wait};
+use super::super::runtime::operation::{Registration, wait};
 use super::UdpReceiver;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -35,11 +35,6 @@ impl<S> PollSocket<S> {
 
     pub(super) fn from_rc(socket: Rc<S>) -> Self {
         Self { socket, read: None, write: None }
-    }
-
-    pub(super) fn into_inner(self) -> Rc<S> {
-        // drop pending poll registrations before trying to unwrap the socket.
-        self.socket
     }
 
     /// access socket options or attempt an immediate operation.

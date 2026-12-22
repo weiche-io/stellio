@@ -168,7 +168,7 @@ fn ready_sockets_share_one_delivery_and_leave_no_stale_events() -> io::Result<()
                 // all polls can complete on submission. a full batch must wake
                 // every waiter, and a lone poll must not wait for the next one.
                 let waits =
-                    (0..count).map(|_| readiness::wait(socket.clone(), libc::POLLOUT));
+                    (0..count).map(|_| operation::wait(socket.clone(), libc::POLLOUT));
                 futures::future::try_join_all(waits).await
             })??;
             let control = &runtime.worker.as_ref().unwrap().clock.control;
@@ -196,9 +196,11 @@ fn socket_cancellation_and_datagrams_share_the_batch() -> io::Result<()> {
                 super::super::net::UdpSocket::bind("[::1]:0".parse().unwrap())?
                     .into_multishot(8, 64)?;
             let permit = handle.try_reserve().unwrap();
-            let mut idle = Box::pin(
-                readiness::wait(socket.clone(), libc::POLLIN).holding(Some(permit)),
-            );
+            let mut idle = Box::pin(operation::submit(
+                socket.clone(),
+                request::Request::Poll(libc::POLLIN as u32),
+                Some(permit),
+            ));
             // the receive forces the idle poll onto the ring before we cancel.
             assert!(futures::poll!(&mut idle).is_pending());
             socket.send_to(b"start", listener.local_addr()?)?;
@@ -209,7 +211,7 @@ fn socket_cancellation_and_datagrams_share_the_batch() -> io::Result<()> {
             // combine a cancellation, its original poll and a UDP receive with
             // more ordinary waits than fit in one command or completion batch.
             socket.send_to(b"next", listener.local_addr()?)?;
-            let waits = (0..35).map(|_| readiness::wait(socket.clone(), libc::POLLOUT));
+            let waits = (0..35).map(|_| operation::wait(socket.clone(), libc::POLLOUT));
             let (packet, _, credit) = futures::try_join!(
                 listener.recv(),
                 futures::future::try_join_all(waits),

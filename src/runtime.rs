@@ -6,8 +6,9 @@ pub use capacity::{Capacity, Handle, Pressure, RelayPermit, RuntimeState, Teleme
 mod notify;
 mod pressure;
 
-pub mod readiness;
+pub mod operation;
 mod relay;
+pub mod request;
 mod task;
 #[cfg(test)]
 mod tests;
@@ -48,7 +49,7 @@ impl Drop for Enter {
 struct Local {
     pool: RefCell<Pool>,
     handle: Handle,
-    waits: RefCell<readiness::Waits>,
+    waits: RefCell<operation::Waits>,
     ready: Ready,
     next: Cell<u64>,
     tasks: Tasks,
@@ -56,7 +57,21 @@ struct Local {
     relays: RefCell<HashMap<u64, Completion>>,
 }
 
+impl Drop for Local {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 impl Local {
+    fn retire(&self) {
+        let mut pool = self.pool.borrow_mut();
+        if let Ok((fd, _)) = pool.udp() {
+            self.waits.borrow_mut().quiesce(fd);
+        }
+        pool.retire();
+    }
+
     fn id(&self) -> u64 {
         // old wakers must never refer to a new task, timer or relay.
         let id = self.next.get();
@@ -91,8 +106,8 @@ impl Local {
 /// drive it. spawned tasks persist between calls to [Runtime::block_on] and
 /// are cancelled on shutdown or a fatal driver error.
 ///
-/// dropping the runtime drives cancellation of outstanding multishot UDP
-/// receives without polling tasks. the drain has a one-second deadline.
+/// dropping the runtime drives cancellation of outstanding socket
+/// requests without polling tasks. the drain has a one-second deadline.
 /// for an explicit port handoff, await [super::net::MultishotUdp::close]
 /// while the runtime is still running.
 ///
@@ -239,7 +254,7 @@ impl Runtime {
     }
 
     /// stop accepting work and release the worker without polling user tasks.
-    /// drain multishot UDP receives for up to one second. a failed drain
+    /// drain socket requests for up to one second. a failed drain
     /// retires the ring and returns the error. repeated clean shutdowns succeed.
     pub fn shutdown(&mut self) -> io::Result<()> {
         // a failed issuer must never re-enter its ring or become closed.
@@ -254,7 +269,7 @@ impl Runtime {
             handle: &self.handle,
             outcome: RuntimeState::Failed,
         };
-        worker.drain_udp()?;
+        worker.drain()?;
         drop(worker);
         shutdown.outcome = RuntimeState::Closed;
         Ok(())
@@ -281,7 +296,7 @@ impl Runtime {
             // close remote admission before retiring any descriptors or guards.
             self.handle.set_state(RuntimeState::Failed);
             retired = self.worker.take().unwrap();
-            retired.local.pool.borrow_mut().retire();
+            retired.local.retire();
         }
         result
     }
@@ -315,11 +330,11 @@ impl Budget {
 
 impl Control {
     /// start a fresh event batch and build the shared submission stack.
-    /// shutdown only submits UDP cancellations and leaves socket waits alone.
+    /// shutdown submits only cancellations, preserving the same FIFO order.
     fn prepare(
         &mut self,
         streams: &mut datagram::Streams,
-        waits: Option<&mut readiness::Waits>,
+        waits: Option<&mut operation::Waits>,
     ) -> (bool, bool) {
         self.received = 0;
         self.count = 0;

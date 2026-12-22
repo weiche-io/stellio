@@ -63,7 +63,7 @@ pub fn exercise() -> Result<()> {
             }
             assert_eq!(peer.read(&mut buf).await?, 0);
             peer.write_all(b"tail").await?;
-            peer.shutdown(Shutdown::Write)
+            peer.shutdown(Shutdown::Write).await
         });
         let client = TcpStream::connect(client_addr).await?;
         client.write_all(b"prefix").await?;
@@ -79,7 +79,7 @@ pub fn exercise() -> Result<()> {
         for i in 0..256 {
             client.write_all(&[i as u8; 32768]).await?;
         }
-        client.shutdown(Shutdown::Write)?;
+        client.shutdown(Shutdown::Write).await?;
         client.read_exact(&mut buf[..4]).await?;
         assert_eq!(&buf[..4], b"tail");
         assert_eq!(client.read(&mut buf).await?, 0);
@@ -103,7 +103,7 @@ pub fn burst() -> Result<()> {
                 spawn(async move {
                     let s = TcpStream::connect(address).await?;
                     s.write_all(&[n]).await?;
-                    s.shutdown(Shutdown::Write)?;
+                    s.shutdown(Shutdown::Write).await?;
                     let mut answer = [0];
                     s.read_exact(&mut answer).await?;
                     assert_eq!(answer, [n]);
@@ -162,7 +162,7 @@ pub fn cancel() -> Result<()> {
         })
         .await??;
         drop(probe);
-        // POLLOUT on a failed connect must expose SO_ERROR.
+        // a failed connect must expose the CQE error.
         assert_eq!(
             TcpStream::connect(addr).await.unwrap_err().kind(),
             std::io::ErrorKind::ConnectionRefused

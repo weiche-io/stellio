@@ -419,7 +419,7 @@ fn session_replays_prefix_once_before_starting_the_relay() -> io::Result<()> {
         // only the body belongs to the transfer counters.
         assert_eq!(&data, b"headerbody");
         assert_eq!(relay.progress().unwrap().upload, 4);
-        server.shutdown(Shutdown::Write)?;
+        server.shutdown(Shutdown::Write).await?;
         let stats = (&mut relay).await?;
         assert_eq!(stats.progress.upload, 4);
         assert!(relay.progress().is_none());
