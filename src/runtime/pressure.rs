@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 const PERIOD: Duration = Duration::from_millis(20);
 const REFRESH: Duration = Duration::from_secs(1);
-const STALE: Duration = Duration::from_secs(2);
+pub(super) const STALE: Duration = Duration::from_secs(2);
 
 #[derive(Default, Clone, Copy)]
 pub struct Sample {
@@ -178,10 +178,12 @@ mod tests {
     fn slow_polls_cannot_change_or_reopen_the_ledger() {
         let handle = Handle::new(4, Driver::Splice, None);
         let mut m = Monitor::default();
+        assert!(!handle.delayed(PERIOD));
         for _ in 0..4 {
             // even consecutive delays with queued work are purely observational.
             m.poll(Instant::now() - PERIOD, 128);
             m.publish(&handle, Instant::now());
+            assert!(handle.delayed(PERIOD));
             let s = handle.telemetry();
             assert_eq!((s.pressure.ready, handle.capacity().limit), (Some(128), 4));
             assert_eq!((s.data_cqes, s.queue_wait_floor_ns), (0, 0));
@@ -192,7 +194,9 @@ mod tests {
         drop(permits);
         // a delayed publication cannot grant a permit after shutdown.
         m.sample.at = Some(Instant::now() - STALE - PERIOD);
+        m.sample.delay_us = 100_000;
         m.publish(&handle, Instant::now());
+        assert!(!handle.delayed(PERIOD));
         let s = handle.pressure();
         assert_eq!((s.ready, s.delay_us, s.stalled), (None, None, None));
         let s = handle.capacity();

@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::sync::{
     Arc, Mutex,
     atomic::{
-        AtomicU8, AtomicUsize,
+        AtomicU8, AtomicU64, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
@@ -43,6 +43,9 @@ struct State {
     running: AtomicUsize,
     // outside the reservation path. publish one consistent snapshot per window.
     sample: Mutex<Sample>,
+    epoch: std::time::Instant,
+    // high bits hold the publication time, low bits hold peak delay.
+    delay: AtomicU64,
 }
 
 /// advisory relay occupancy. only [Handle::try_reserve] guarantees a slot.
@@ -147,6 +150,8 @@ impl Handle {
             state: AtomicU8::new(RuntimeState::Running as u8),
             running: 0.into(),
             sample: Mutex::default(),
+            epoch: std::time::Instant::now(),
+            delay: 0.into(),
         }))
     }
 
@@ -228,6 +233,18 @@ impl Handle {
         self.telemetry().pressure
     }
 
+    /// test the last wake-to-poll peak without locking the telemetry snapshot.
+    /// an unpublished or stale window never triggers a handoff.
+    pub fn delayed(&self, threshold: std::time::Duration) -> bool {
+        let word = self.0.delay.load(Relaxed);
+        let delay = word & 0xffffff;
+        if delay == 0 || u128::from(delay) < threshold.as_micros() {
+            return false;
+        }
+        let now = self.0.epoch.elapsed().as_millis() as u64;
+        now.saturating_sub(word >> 24) <= super::pressure::STALE.as_millis() as u64
+    }
+
     /// read a consistent snapshot of sampled load and completion counters.
     pub fn telemetry(&self) -> Telemetry {
         let sample = *self.0.sample.lock().unwrap();
@@ -264,6 +281,14 @@ impl Handle {
     }
 
     pub(super) fn publish(&self, sample: Sample) {
+        let word = sample
+            .at
+            .and_then(|at| at.checked_duration_since(self.0.epoch))
+            .map_or(0, |elapsed| {
+                let ms = elapsed.as_millis() as u64;
+                (ms << 24) | sample.delay_us.min(0xffffff) as u64
+            });
+        self.0.delay.store(word, Relaxed);
         *self.0.sample.lock().unwrap() = sample;
     }
 }
