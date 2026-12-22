@@ -51,15 +51,9 @@ impl Pool {
         self.backend = None;
     }
 
-    pub fn admit(
-        &mut self,
-        key: u64,
-        client: TcpStream,
-        upstream: TcpStream,
-    ) -> io::Result<usize> {
+    pub fn admit(&mut self, key: u64, streams: [TcpStream; 2]) -> io::Result<usize> {
         // do not change socket flags or touch a live buffer group on overflow.
         let id = *self.free.last().ok_or(io::ErrorKind::WouldBlock)?;
-        let streams = [client, upstream];
         self.backend.as_mut().ok_or_else(retired)?.admit(id, &streams)?;
         self.free.pop();
         self.starts.push_back(id as u32);

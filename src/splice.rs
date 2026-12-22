@@ -30,19 +30,6 @@ pub struct Lane {
 
 type Pipe = (io::PipeReader, io::PipeWriter);
 
-impl Lane {
-    fn new(input: &TcpStream, output: &TcpStream, pipe: &Pipe, window: u32) -> Self {
-        Self {
-            input: input.as_raw_fd(),
-            output: output.as_raw_fd(),
-            reader: pipe.0.as_raw_fd(),
-            writer: pipe.1.as_raw_fd(),
-            window,
-            ..Self::default()
-        }
-    }
-}
-
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 pub struct Batch {
@@ -58,38 +45,6 @@ impl Batch {
     pub fn blocked(&self) -> bool {
         self.failed().is_none()
             && self.branches.iter().any(|p| p.buffered > 0 && p.polling != 0)
-    }
-
-    fn progress(&self) -> RelayProgress {
-        let [up, down] = &self.branches;
-        RelayProgress {
-            backpressured: self.blocked(),
-            upload: up.bytes + u64::from(up.buffered),
-            download: down.bytes,
-            up_eof: up.eof != 0,
-            down_eof: down.done != 0,
-            completions: up.completions + down.completions,
-            read_waits: up.read_waits + down.read_waits,
-            write_waits: up.write_waits + down.write_waits,
-            ..Default::default()
-        }
-    }
-
-    fn report(&self) -> io::Result<RelayStats> {
-        // keep the first socket error across cancellation of its sibling.
-        if let Some(errno) = self.failed() {
-            return Err(io::Error::from_raw_os_error(errno));
-        }
-        let [up, down] = &self.branches;
-        Ok(RelayStats {
-            upload: up.bytes,
-            download: down.bytes,
-            enters: 0,
-            completions: up.completions + down.completions,
-            read_waits: up.read_waits + down.read_waits,
-            write_waits: up.write_waits + down.write_waits,
-            multishot: None,
-        })
     }
 }
 
@@ -124,21 +79,37 @@ impl<E: Engine> Backend for Splice<E> {
     }
 
     fn admit(&mut self, id: usize, streams: &[TcpStream; 2]) -> io::Result<()> {
-        let [client, upstream] = streams;
-        client.set_nonblocking(true)?;
-        upstream.set_nonblocking(true)?;
+        for stream in streams {
+            stream.set_nonblocking(true)?;
+        }
         let pipes = [io::pipe()?, io::pipe()?];
-        let branches = [
-            Lane::new(client, upstream, &pipes[0], E::WINDOW),
-            Lane::new(upstream, client, &pipes[1], E::WINDOW),
-        ];
+        let branches = std::array::from_fn(|i| Lane {
+            input: streams[i].as_raw_fd(),
+            output: streams[1 - i].as_raw_fd(),
+            reader: pipes[i].0.as_raw_fd(),
+            writer: pipes[i].1.as_raw_fd(),
+            window: E::WINDOW,
+            ..Lane::default()
+        });
         *self.engine.batch(id) = Batch { branches, cancel: 0 };
         self.pipes[id] = Some(pipes);
         Ok(())
     }
 
     fn progress(&mut self, id: usize) -> RelayProgress {
-        self.engine.batch(id).progress()
+        let batch = self.engine.batch(id);
+        let [up, down] = &batch.branches;
+        RelayProgress {
+            backpressured: batch.blocked(),
+            upload: up.bytes + u64::from(up.buffered),
+            download: down.bytes,
+            up_eof: up.eof != 0,
+            down_eof: down.done != 0,
+            completions: up.completions + down.completions,
+            read_waits: up.read_waits + down.read_waits,
+            write_waits: up.write_waits + down.write_waits,
+            ..Default::default()
+        }
     }
 
     fn turn(&mut self, control: &mut Control, starts: Starts<'_>) -> io::Result<Turn> {
@@ -147,6 +118,20 @@ impl<E: Engine> Backend for Splice<E> {
 
     fn report(&mut self, id: usize) -> io::Result<io::Result<RelayStats>> {
         self.pipes[id] = None;
-        Ok(self.engine.batch(id).report())
+        let batch = self.engine.batch(id);
+        // keep the first socket error across cancellation of its sibling.
+        if let Some(errno) = batch.failed() {
+            return Ok(Err(io::Error::from_raw_os_error(errno)));
+        }
+        let [up, down] = &batch.branches;
+        Ok(Ok(RelayStats {
+            upload: up.bytes,
+            download: down.bytes,
+            enters: 0,
+            completions: up.completions + down.completions,
+            read_waits: up.read_waits + down.read_waits,
+            write_waits: up.write_waits + down.write_waits,
+            multishot: None,
+        }))
     }
 }

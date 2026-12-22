@@ -104,16 +104,12 @@ impl Drop for Request {
 /// shuts down both sockets. do not perform concurrent I/O on these streams.
 pub async fn relay(client: TcpStream, upstream: TcpStream) -> Result<RelayStats> {
     let permit = Handle::current().reserve().await?;
-    let (request, _) = permit.admit(client, upstream)?;
+    let (request, _) = permit.admit([client, upstream])?;
     request.await
 }
 
 impl RelayPermit {
-    fn admit(
-        self,
-        client: TcpStream,
-        upstream: TcpStream,
-    ) -> Result<(Request, Admission)> {
+    fn admit(self, streams: [TcpStream; 2]) -> Result<(Request, Admission)> {
         let local = current();
         // handle identity protects the destination's physical slot budget.
         if !self.belongs_to(&local.handle) {
@@ -121,7 +117,7 @@ impl RelayPermit {
         }
         let id = local.id();
         let mut ring = local.pool.borrow_mut();
-        let slot = ring.admit(id, client, upstream)?;
+        let slot = ring.admit(id, streams)?;
         let admission = Admission {
             driver: local.handle.driver(),
             concurrency: local.handle.capacity() - ring.available(),
@@ -143,7 +139,7 @@ impl RelayPermit {
         client: super::super::net::TcpStream,
         upstream: super::super::net::TcpStream,
     ) -> Result<RelayStats> {
-        let (request, _) = self.admit(client.into_std()?, upstream.into_std()?)?;
+        let (request, _) = self.admit([client.into_std()?, upstream.into_std()?])?;
         request.await
     }
 
@@ -165,7 +161,7 @@ impl RelayPermit {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         let (mut request, admission) =
-            self.admit(client.into_std()?, upstream.into_std()?)?;
+            self.admit([client.into_std()?, upstream.into_std()?])?;
         on_admit(admission);
         loop {
             // poll the result first. a completed slot may already be in use again.

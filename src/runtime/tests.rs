@@ -243,8 +243,8 @@ fn starts_and_polls_have_independent_quotas() -> io::Result<()> {
         let mut runtime = Runtime::for_worker(2, index, 4)?;
         let worker = runtime.worker.as_mut().unwrap();
         let mut pool = worker.local.pool.borrow_mut();
-        let first = pool.admit(1, down, up)?;
-        let last = pool.admit(2, down2, up2)?;
+        let first = pool.admit(1, [down, up])?;
+        let last = pool.admit(2, [down2, up2])?;
         let budget = Budget { starts: 1, cqes: 2, ..Budget::NORMAL };
         worker.clock.arm(None, true, budget)?;
         let control = &mut worker.clock.control;
