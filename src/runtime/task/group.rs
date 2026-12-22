@@ -154,14 +154,15 @@ impl Drop for TaskGroup {
 }
 
 impl TaskSpawner {
-    /// start a child or return false and drop the future if the group is closed.
+    /// drop the future and return false if the group or worker has closed.
     ///
     /// # panics
     ///
     /// panics for a live group outside its owning worker.
     pub fn spawn(&self, future: impl Future<Output = ()> + 'static) -> bool {
         let Some(group) = self.0.upgrade() else { return false };
-        if group.closed.get() {
+        // an external group handle can outlive its runtime.
+        if group.closed.get() || group.owner.strong_count() == 0 {
             return false;
         }
         group.spawn(future);
@@ -230,6 +231,27 @@ mod tests {
             // both payloads must be gone when cancellation returns.
             assert_eq!(dropped.get(), 2);
         })
+    }
+
+    #[test]
+    fn shutdown_retires_children_before_the_group_owner() -> io::Result<()> {
+        let mut runtime = Runtime::with_capacity(1)?;
+        let dropped = Rc::new(Cell::new(0));
+        let group = runtime.block_on(async {
+            let group = TaskGroup::new();
+            let guard = Guard(dropped.clone());
+            group.spawn(async move {
+                let _guard = guard;
+                pending::<()>().await;
+            });
+            group
+        })?;
+        runtime.shutdown()?;
+        // a callback may still have a live group but no worker to run it.
+        assert!(!group.spawner().spawn(async {}));
+        assert_eq!(dropped.get(), 1);
+        futures::executor::block_on(group.join());
+        Ok(())
     }
 
     #[test]
