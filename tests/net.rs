@@ -46,3 +46,100 @@ fn poll_socket_keeps_independent_waiters() -> std::io::Result<()> {
         Ok::<_, io::Error>(())
     })?
 }
+
+#[test]
+fn owned_buffers_survive_short_sends_and_half_close() -> std::io::Result<()> {
+    use bytes::{Bytes, BytesMut};
+    use std::{io, net::Shutdown, time::Duration};
+    use stellio::{
+        Driver, Runtime,
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        Runtime::builder().capacity(2).prefer(driver).build()?.block_on(
+            timeout(Duration::from_secs(4), async {
+                let listener = TcpListener::bind("[::1]:0".parse().unwrap())?;
+                let client = TcpStream::connect(listener.local_addr()?).await?;
+                let (server, _) = listener.accept().await?;
+                let mut buf = BytesMut::with_capacity(32);
+                buf.extend_from_slice(b"head");
+                let address = buf.as_ptr();
+                let mut recv = Box::pin(client.recv(buf));
+                server.write_all(b"x").await?;
+                // queued data still needs a turn and a CQE before ownership returns.
+                assert!(futures::poll!(&mut recv).is_pending());
+                let (buf, n) = recv.await?;
+                assert_eq!((buf.as_ptr(), n, &buf[..]), (address, 1, &b"headx"[..]));
+                let parts: Vec<_> =
+                    (0..137).map(|i| Bytes::from(vec![i; 8192])).collect();
+                let write = async {
+                    let empty = client.send_vectored(parts).await?;
+                    assert!(empty.is_empty());
+                    client.shutdown(Shutdown::Write).await
+                };
+                let read = async {
+                    let mut stripe = [0; 8192];
+                    for i in 0..137 {
+                        server.read_exact(&mut stripe).await?;
+                        // partial sends and iovec boundaries must not reorder bytes.
+                        assert!(stripe.iter().all(|&b| b == i));
+                    }
+                    assert_eq!(server.read(&mut stripe).await?, 0);
+                    server.write_all(b"tail").await
+                };
+                futures::try_join!(write, read)?;
+                let mut tail = [0; 4];
+                client.read_exact(&mut tail).await?;
+                assert_eq!(&tail, b"tail");
+                Ok::<_, io::Error>(())
+            }),
+        )???;
+    }
+    Ok(())
+}
+
+#[test]
+fn peek_waits_for_a_fragmented_preface() -> std::io::Result<()> {
+    use std::{io, os::fd::AsRawFd, time::Duration};
+    use stellio::{
+        Driver, Runtime,
+        net::{TcpListener, TcpStream},
+        time::timeout,
+    };
+
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        Runtime::builder().capacity(2).prefer(driver).build()?.block_on(
+            timeout(Duration::from_secs(2), async {
+                let listener = TcpListener::bind("[::1]:0".parse().unwrap())?;
+                let client = TcpStream::connect(listener.local_addr()?).await?;
+                let (server, _) = listener.accept().await?;
+                client.write_all(b"P").await?;
+                let mut buf = [0; 3];
+                assert_eq!(server.peek(&mut buf).await?, 1);
+                let low = 2i32;
+                // SO_RCVLOWAT must defer a second peek until the prefix grows.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        server.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_RCVLOWAT,
+                        (&raw const low).cast(),
+                        4,
+                    )
+                };
+                assert_eq!(rc, 0);
+                let mut peek = Box::pin(server.peek(&mut buf));
+                assert!(timeout(Duration::from_millis(5), &mut peek).await.is_err());
+                client.write_all(b"RI").await?;
+                assert_eq!(peek.await?, 3);
+                assert_eq!(&buf, b"PRI");
+                server.read_exact(&mut buf).await?;
+                assert_eq!(&buf, b"PRI");
+                Ok::<_, io::Error>(())
+            }),
+        )???;
+    }
+    Ok(())
+}
