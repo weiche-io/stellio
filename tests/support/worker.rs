@@ -194,6 +194,29 @@ fn a_foreign_permit_cannot_spend_another_workers_slot() -> io::Result<()> {
 }
 
 #[test]
+fn a_reset_releases_the_only_slot_without_retiring_the_ring() -> io::Result<()> {
+    for index in [0, 1, 3] {
+        let mut worker = Runtime::for_worker(1, index, 4)?;
+        let failed = Pair::new()?;
+        // reset the client while the other direction still waits for input.
+        socket2::SockRef::from(&failed.client).set_linger(Some(Duration::ZERO))?;
+        drop(failed.client);
+        let mut next = Pair::filled(17)?;
+        worker.block_on(timeout(Duration::from_secs(2), async {
+            let error = relay(failed.down, failed.up).await.unwrap_err();
+            // a peer failure must leave the same ring usable with fresh buffers.
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+            let report = relay(next.down, next.up).await?;
+            assert_eq!((report.upload, report.download), (4096, 8192));
+            Ok::<_, io::Error>(())
+        }))???;
+        check(&mut next.client, 17, 8192)?;
+        check(&mut next.origin, !17, 4096)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn startup_reports_the_selected_driver_and_any_fallback() -> io::Result<()> {
     use stellio::Driver::{BpfSplice, Multishot, Splice};
 
