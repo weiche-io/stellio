@@ -6,7 +6,11 @@ use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 
 use self::buffers::{Buffers, COUNT};
-use super::{MAX_RELAYS, RelayStats, bpf::Ring};
+use super::{
+    MAX_RELAYS, RelayStats,
+    bpf::Ring,
+    driver::{Backend, Starts},
+};
 
 const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/multishot.bpf.o"));
 
@@ -110,11 +114,6 @@ impl Drop for Multishot {
 }
 
 impl Multishot {
-    pub fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
-        use std::os::fd::AsFd;
-        self.ring.fd().as_fd()
-    }
-
     pub fn new(capacity: usize) -> io::Result<Self> {
         let mut buffers = Buffers::new(capacity)?;
         // the state mirrors the scheduler map. the CQ has room for all buffers,
@@ -133,8 +132,20 @@ impl Multishot {
         }
         Ok(Self { ring, buffers: Some(buffers), capacity })
     }
+}
 
-    pub fn schedule(&mut self, slot: usize, client: &TcpStream, upstream: &TcpStream) {
+impl Backend for Multishot {
+    fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.ring.fd().as_fd()
+    }
+
+    fn admit(
+        &mut self,
+        slot: usize,
+        client: &TcpStream,
+        upstream: &TcpStream,
+    ) -> io::Result<()> {
         let buffers = self.buffers.as_ref().unwrap();
         let state = self.ring.state();
         let transfer = &mut state.slots[slot];
@@ -152,9 +163,10 @@ impl Multishot {
                 ..Lane::default()
             };
         }
+        Ok(())
     }
 
-    pub fn progress(&mut self, id: usize) -> super::RelayProgress {
+    fn progress(&mut self, id: usize) -> super::RelayProgress {
         let slot = &self.ring.state().slots[id];
         let [up, down] = &slot.lanes;
         // partially sent data is still in the first outstanding descriptor.
@@ -181,15 +193,15 @@ impl Multishot {
         }
     }
 
-    pub fn turn(
+    fn turn(
         &mut self,
         control: &mut super::Control,
-        starts: super::pool::Starts<'_>,
+        starts: Starts<'_>,
     ) -> io::Result<(u64, Option<usize>)> {
         self.ring.turn(control, starts)
     }
 
-    pub fn report(&mut self, slot: usize) -> io::Result<io::Result<RelayStats>> {
+    fn report(&mut self, slot: usize) -> io::Result<io::Result<RelayStats>> {
         let state = self.ring.state();
         let failed = state.slots[slot].error < 0;
         let buffers = self.buffers.as_mut().unwrap();

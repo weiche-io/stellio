@@ -1,8 +1,12 @@
 //! choose and open the worker's ring once, before admitting any work.
+use std::collections::vec_deque;
 use std::io;
+use std::net::TcpStream;
+use std::os::fd::BorrowedFd;
 
 use super::{
-    MAX_RELAYS, Scheduler, bpf::Bpf, multishot::Multishot, splice::Splice, user::User,
+    Control, MAX_RELAYS, RelayProgress, RelayStats, bpf::Bpf, multishot::Multishot,
+    splice::Splice, user::User,
 };
 
 /// the TCP relay driver selected at worker startup. inspect [super::Pressure::driver]
@@ -23,9 +27,30 @@ pub enum Driver {
     Multishot,
 }
 
-pub enum Backend {
-    Splice(Box<dyn Scheduler>),
-    Multishot(Multishot),
+// the pool owns admission order. each driver receives only this turn's
+// FIFO prefix and must start both directions before servicing completions.
+pub type Starts<'a> = vec_deque::Drain<'a, u32>;
+
+// the issuer owns the sockets. a backend owns everything else needed to
+// run the slot until both directions and any cancellation have drained.
+pub trait Backend {
+    fn fd(&self) -> BorrowedFd<'_>;
+    fn admit(
+        &mut self,
+        id: usize,
+        client: &TcpStream,
+        upstream: &TcpStream,
+    ) -> io::Result<()>;
+    fn progress(&mut self, id: usize) -> RelayProgress;
+    fn turn(
+        &mut self,
+        control: &mut Control,
+        starts: Starts<'_>,
+    ) -> io::Result<(u64, Option<usize>)>;
+
+    // an outer error retires the ring. an inner error finishes just this
+    // relay and returns the slot to the pool.
+    fn report(&mut self, id: usize) -> io::Result<io::Result<RelayStats>>;
 }
 
 impl Driver {
@@ -36,18 +61,18 @@ impl Driver {
         CYCLE[index % CYCLE.len()]
     }
 
-    fn open(self, capacity: usize) -> io::Result<Backend> {
+    fn open(self, capacity: usize) -> io::Result<Box<dyn Backend>> {
         Ok(match self {
-            Self::Splice => Backend::Splice(Box::new(Splice::<User>::new(capacity)?)),
-            Self::BpfSplice => Backend::Splice(Box::new(Splice::<Bpf>::new(capacity)?)),
-            Self::Multishot => Backend::Multishot(Multishot::new(capacity)?),
+            Self::Splice => Box::new(Splice::<User>::new(capacity)?),
+            Self::BpfSplice => Box::new(Splice::<Bpf>::new(capacity)?),
+            Self::Multishot => Box::new(Multishot::new(capacity)?),
         })
     }
 }
 
 pub struct Selected {
     pub driver: Driver,
-    pub backend: Backend,
+    pub backend: Box<dyn Backend>,
     pub setup_error: Option<io::Error>,
 }
 

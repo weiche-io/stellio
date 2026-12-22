@@ -7,7 +7,7 @@ use io_uring::{IoUring, cqueue, squeue::Entry, types::Fd};
 
 use super::splice::{Batch, Engine, Lane};
 use super::{
-    CONTROL_TAG, Control, Event, MAX_RELAYS, POLL_CANCEL, UDP_TAG, pool::Starts,
+    CONTROL_TAG, Control, Event, MAX_RELAYS, POLL_CANCEL, UDP_TAG, driver::Starts,
 };
 
 pub struct User {

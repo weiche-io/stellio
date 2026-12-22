@@ -3,7 +3,10 @@ use std::io;
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 
-use super::{Control, RelayProgress, RelayStats, Scheduler, pool::Starts};
+use super::{
+    Control, RelayProgress, RelayStats,
+    driver::{Backend, Starts},
+};
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -119,7 +122,7 @@ impl<E: Engine> Splice<E> {
     }
 }
 
-impl<E: Engine> Scheduler for Splice<E> {
+impl<E: Engine> Backend for Splice<E> {
     fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.engine.fd()
     }
@@ -154,8 +157,8 @@ impl<E: Engine> Scheduler for Splice<E> {
         self.engine.turn(control, starts)
     }
 
-    fn report(&mut self, id: usize) -> io::Result<RelayStats> {
+    fn report(&mut self, id: usize) -> io::Result<io::Result<RelayStats>> {
         self.pipes[id] = None;
-        self.engine.batch(id).report()
+        Ok(self.engine.batch(id).report())
     }
 }

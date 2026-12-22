@@ -9,7 +9,7 @@ use libbpf_sys as bpf;
 use linux_raw_sys::io_uring as uring;
 
 use super::splice::{Batch, Engine};
-use super::{MAX_RELAYS, pool::Starts};
+use super::{MAX_RELAYS, driver::Starts};
 
 const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flow.bpf.o"));
 // linux 7.3 UAPI, missing from linux-raw-sys 0.12

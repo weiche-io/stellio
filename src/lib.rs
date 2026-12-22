@@ -75,7 +75,6 @@ mod uring;
 mod user;
 
 use std::io;
-use std::net::TcpStream;
 
 pub use self::driver::Driver;
 pub use self::multishot::BufferStats;
@@ -178,25 +177,6 @@ impl Probe {
             ..Self::default()
         };
     }
-}
-
-// only the issuer allocates slots. a slot can be reused after its report, when
-// both its branches and any outstanding cancellation have been reaped.
-trait Scheduler {
-    fn fd(&self) -> std::os::fd::BorrowedFd<'_>;
-    fn turn(
-        &mut self,
-        control: &mut Control,
-        starts: pool::Starts<'_>,
-    ) -> io::Result<(u64, Option<usize>)>;
-    fn admit(
-        &mut self,
-        id: usize,
-        client: &TcpStream,
-        upstream: &TcpStream,
-    ) -> io::Result<()>;
-    fn progress(&mut self, id: usize) -> RelayProgress;
-    fn report(&mut self, id: usize) -> io::Result<RelayStats>;
 }
 
 /// cumulative counters from [RelayPermit::relay_observed], measured at the client
