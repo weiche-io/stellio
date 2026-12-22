@@ -92,7 +92,7 @@ impl Drop for Request {
         } else {
             // cancel I/O, retaining ownership until the final CQE.
             let waker = entry.waker.take();
-            owner.pool.borrow().cancel(self.id);
+            owner.pool.borrow().cancel(self.slot, self.id);
             drop(relays);
             drop(waker);
         }

@@ -1,6 +1,13 @@
 use super::*;
 use std::future::pending;
-use std::net::{Ipv6Addr, TcpListener, TcpStream};
+use std::net::{Ipv6Addr, Shutdown, TcpListener, TcpStream};
+use std::time::Duration;
+
+fn pair() -> io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0))?;
+    let peer = TcpStream::connect((Ipv6Addr::LOCALHOST, listener.local_addr()?.port()))?;
+    Ok((peer, listener.accept()?.0))
+}
 
 struct OnDrop(Handle, RuntimeState);
 
@@ -18,12 +25,8 @@ fn failed_control_poll_retires_the_worker_before_returning() -> io::Result<()> {
         let mut runtime = Runtime::for_worker(3, index, 4)?;
         let handle = runtime.handle();
         let external = handle.try_reserve().unwrap();
-        let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0))?;
-        let addr = (Ipv6Addr::LOCALHOST, listener.local_addr()?.port());
-        let _client = TcpStream::connect(addr)?;
-        let _server = TcpStream::connect(addr)?;
-        let down = listener.accept()?.0;
-        let up = listener.accept()?.0;
+        let (_client, down) = pair()?;
+        let (_server, up) = pair()?;
         // inject an invalid control poll without closing any owned fd.
         runtime.worker.as_mut().unwrap().clock.control.fd[0] = -1;
         let mut task = None;
@@ -84,5 +87,47 @@ fn shutdown_stops_admission_before_cancelling_tasks() -> io::Result<()> {
     assert!(futures::executor::block_on(task.unwrap()).is_err());
     let err = runtime.block_on(async {}).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    Ok(())
+}
+
+#[test]
+fn stale_cancellation_cannot_shut_down_a_reused_slot() -> io::Result<()> {
+    use std::io::Write;
+
+    for index in [0, 1, 3] {
+        let mut runtime = Runtime::for_worker(1, index, 4)?;
+        let handle = runtime.handle();
+        runtime.block_on(time::timeout(Duration::from_secs(2), async {
+            let (client, down) = pair()?;
+            let (server, up) = pair()?;
+            client.shutdown(Shutdown::Write)?;
+            server.shutdown(Shutdown::Write)?;
+            let mut old = Box::pin(relay(down, up));
+            // let the ring finish without consuming the old future's result.
+            assert!(futures::poll!(&mut old).is_pending());
+            let key = *current().relays.borrow().keys().next().unwrap();
+            while handle.pressure().running != 0 {
+                time::sleep(Duration::from_millis(1)).await;
+            }
+            current().pool.borrow().cancel(0, key);
+
+            let (mut client, down) = pair()?;
+            let (mut server, up) = pair()?;
+            let mut next = Box::pin(relay(down, up));
+            // capacity one forces reuse. both delayed cancellation and dropping
+            // the old result must leave the new occupant's sockets usable.
+            assert!(futures::poll!(&mut next).is_pending());
+            assert_eq!(handle.pressure().running, 1);
+            current().pool.borrow().cancel(0, key);
+            drop(old);
+            client.write_all(b"up")?;
+            server.write_all(b"down")?;
+            client.shutdown(Shutdown::Write)?;
+            server.shutdown(Shutdown::Write)?;
+            let stats = next.await?;
+            assert_eq!((stats.upload, stats.download), (2, 4));
+            Ok::<_, io::Error>(())
+        }))???;
+    }
     Ok(())
 }

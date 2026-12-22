@@ -130,12 +130,15 @@ impl Pool {
         })
     }
 
-    pub fn cancel(&self, key: u64) {
+    pub fn cancel(&self, slot: usize, key: u64) {
+        // a completed relay can leave its slot free or already reused.
+        let Some(pending) = &self.slots[slot] else { return };
+        if pending.key != key {
+            return;
+        }
         // wake idle polls without freeing a descriptor still in the kernel.
-        if let Some(slot) = self.slots.iter().flatten().find(|p| p.key == key) {
-            for stream in &slot.streams {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
+        for stream in &pending.streams {
+            let _ = stream.shutdown(Shutdown::Both);
         }
     }
 
