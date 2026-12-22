@@ -168,3 +168,87 @@ impl TaskSpawner {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{Runtime, time::timeout, yield_now};
+    use super::*;
+    use std::{future::pending, io, time::Duration};
+
+    struct Guard(Rc<Cell<usize>>);
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    #[test]
+    fn group_reaps_children_and_closes_weak_admission() -> io::Result<()> {
+        Runtime::with_capacity(1)?.block_on(async {
+            let group = TaskGroup::new();
+            let spawner = group.spawner();
+            for _ in 0..32 {
+                group.spawn(async {});
+                yield_now().await;
+                // completed children must not accumulate on a long-lived listener.
+                assert!(group.0.children.borrow().is_empty());
+            }
+            let gate = Rc::new(Cell::new(0));
+            let observed = gate.clone();
+            assert!(spawner.spawn(async move {
+                yield_now().await;
+                observed.set(1);
+            }));
+            let mut join = std::pin::pin!(group.join());
+            // a callback cannot add work after the owner starts draining.
+            assert!(futures::poll!(&mut join).is_pending());
+            assert!(!spawner.spawn(async { panic!("late admission") }));
+            join.await;
+            assert_eq!(gate.get(), 1);
+            assert!(!spawner.spawn(async { panic!("dead owner") }));
+        })
+    }
+
+    #[test]
+    fn cancellation_waits_for_parked_and_unpolled_children() -> io::Result<()> {
+        Runtime::with_capacity(1)?.block_on(async {
+            let dropped = Rc::new(Cell::new(0));
+            let group = TaskGroup::new();
+            let first = Guard(dropped.clone());
+            group.spawn(async move {
+                let _guard = first;
+                pending::<()>().await;
+            });
+            yield_now().await;
+            let second = Guard(dropped.clone());
+            group.spawn(async move {
+                drop(second);
+                panic!("cancelled before first poll");
+            });
+            group.cancel().await;
+            // both payloads must be gone when cancellation returns.
+            assert_eq!(dropped.get(), 2);
+        })
+    }
+
+    #[test]
+    fn timed_out_join_cancels_the_remaining_children() -> io::Result<()> {
+        Runtime::with_capacity(1)?.block_on(async {
+            let group = TaskGroup::new();
+            let spawner = group.spawner();
+            let dropped = Rc::new(Cell::new(0));
+            let guard = Guard(dropped.clone());
+            group.spawn(async move {
+                let _guard = guard;
+                pending::<()>().await;
+            });
+            let result = timeout(Duration::from_millis(5), group.join()).await;
+            // an abandoned join must close admission and wake the parked child.
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(!spawner.spawn(async {}));
+            yield_now().await;
+            assert_eq!(dropped.get(), 1);
+        })
+    }
+}
