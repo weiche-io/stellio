@@ -7,8 +7,6 @@
 //! - wrap a preconfigured socket in [PollSocket] to drive a poll-based protocol.
 //!
 //! a pending operation never lends a caller's slice to the kernel.
-#[cfg(feature = "tokio")]
-mod compat;
 mod poll;
 mod udp;
 pub use self::poll::PollSocket;
@@ -60,9 +58,7 @@ impl TcpListener {
     }
 }
 
-/// an established stream owned by its local worker. the optional `tokio`
-/// feature implements `AsyncRead` and `AsyncWrite` on the Stellio ring.
-/// a Tokio runtime is not required.
+/// an established stream owned by its local worker.
 #[derive(Debug)]
 pub struct TcpStream(PollSocket<net::TcpStream>);
 
