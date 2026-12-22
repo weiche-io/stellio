@@ -91,6 +91,32 @@ fn shutdown_stops_admission_before_cancelling_tasks() -> io::Result<()> {
 }
 
 #[test]
+fn panicking_destructor_cannot_leave_a_worker_draining() -> io::Result<()> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("task destructor failed");
+        }
+    }
+
+    let mut runtime = Runtime::for_worker(1, 3, 4)?;
+    let handle = runtime.handle();
+    runtime.block_on(async {
+        let guard = PanicOnDrop;
+        spawn(async move { drop(guard) }).detach();
+    })?;
+    let result = catch_unwind(AssertUnwindSafe(|| runtime.shutdown()));
+    // propagate the user panic, but leave no live issuer or open gate behind.
+    assert!(result.is_err());
+    assert_eq!(handle.state(), RuntimeState::Failed);
+    assert!(handle.try_reserve().is_none());
+    assert_eq!(runtime.shutdown().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    Ok(())
+}
+
+#[test]
 fn stale_cancellation_cannot_shut_down_a_reused_slot() -> io::Result<()> {
     use std::io::Write;
 

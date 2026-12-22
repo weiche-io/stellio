@@ -122,6 +122,19 @@ struct Worker {
     monitor: pressure::Monitor,
 }
 
+// a drain error or a panic in a task destructor must not strand handles
+// in Draining after the runtime has relinquished its worker.
+struct Shutdown<'a> {
+    handle: &'a Handle,
+    outcome: RuntimeState,
+}
+
+impl Drop for Shutdown<'_> {
+    fn drop(&mut self) {
+        self.handle.set_state(self.outcome);
+    }
+}
+
 impl Drop for Runtime {
     fn drop(&mut self) {
         let _ = self.shutdown();
@@ -222,13 +235,13 @@ impl Runtime {
             };
         };
         self.handle.set_state(RuntimeState::Draining);
-        if let Err(error) = worker.drain_udp() {
-            // publish the failure before releasing application guards.
-            self.handle.set_state(RuntimeState::Failed);
-            return Err(error);
-        }
+        let mut shutdown = Shutdown {
+            handle: &self.handle,
+            outcome: RuntimeState::Failed,
+        };
+        worker.drain_udp()?;
         drop(worker);
-        self.handle.set_state(RuntimeState::Closed);
+        shutdown.outcome = RuntimeState::Closed;
         Ok(())
     }
 

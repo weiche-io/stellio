@@ -23,7 +23,7 @@ pub enum RuntimeState {
     Draining,
     /// orderly shutdown completed.
     Closed,
-    /// a driver failure stopped the issuer permanently.
+    /// a driver failure or interrupted shutdown stopped the issuer permanently.
     Failed,
 }
 
