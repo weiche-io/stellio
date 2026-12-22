@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 asyncband = { version = "0.8.1", features = ["semaphore"] }
 bytes = "1"
-compio-buf = "0.8"
+compio-buf = "0.9.0-beta.2"
 futures-channel = "0.3"
 io-uring = { version = "0.7.16", features = ["io_safety"] }
 libbpf-sys = { version = "2", default-features = false }
