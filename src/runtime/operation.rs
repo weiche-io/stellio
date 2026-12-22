@@ -180,33 +180,71 @@ fn register(
     Registration { owner: Rc::downgrade(&local), tag }
 }
 
-pub async fn submit(
+// keep unpolled buffers outside the worker so constructing a future never
+// submits work and moving it before the first poll does not bind an issuer.
+pub enum Submission {
+    New(Rc<dyn AsRawFd>, Request, Option<RelayPermit>),
+    Pending(Registration),
+}
+
+pub fn submit(
     socket: Rc<dyn AsRawFd>,
     request: Request,
     permit: Option<RelayPermit>,
-) -> io::Result<(Request, usize, Option<RelayPermit>)> {
-    let mut registration = register(socket, request, permit);
-    (&mut registration).await?;
-    let local = registration.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
-    let entry = local.waits.borrow_mut().live.remove(&registration.tag).unwrap();
-    Ok((entry.request, entry.result.unwrap() as usize, entry.permit))
+) -> Submission {
+    Submission::New(socket, request, permit)
+}
+
+impl Future for Submission {
+    type Output = io::Result<(Request, usize, Option<RelayPermit>)>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let state = self.get_mut();
+        if let Self::New(socket, request, permit) = state {
+            let request = std::mem::replace(request, Request::Poll(0));
+            // no receive window or payload means no kernel operation, even
+            // for a peek that would otherwise wait for the low watermark.
+            if matches!(&request, Request::Recv(buf, _) if buf.len() == buf.capacity())
+                || matches!(&request, Request::Send(buf) if buf.is_empty())
+                || matches!(&request, Request::Gather(msg) if msg.parts.is_empty())
+            {
+                return Poll::Ready(Ok((request, 0, permit.take())));
+            }
+            *state = Self::Pending(register(socket.clone(), request, permit.take()));
+        }
+        let Self::Pending(registration) = state else { unreachable!() };
+        registration.complete(cx)
+    }
+}
+
+impl Registration {
+    fn complete(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<(Request, usize, Option<RelayPermit>)>> {
+        // a borrowed socket can survive shutdown of the issuing worker.
+        let local = self.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
+        let mut waits = local.waits.borrow_mut();
+        let entry = waits.live.get_mut(&self.tag).unwrap();
+        let Some(n) = entry.result else {
+            entry.waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        };
+        let entry = waits.live.remove(&self.tag).unwrap();
+        self.owner = Weak::new();
+        // a payload guard can register more work when dropped.
+        drop(waits);
+        if n < 0 {
+            return Poll::Ready(Err(io::Error::from_raw_os_error(-n)));
+        }
+        Poll::Ready(Ok((entry.request, n as usize, entry.permit)))
+    }
 }
 
 impl Future for Registration {
     type Output = io::Result<()>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // a borrowed socket can survive shutdown of the issuing worker.
-        let local = self.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
-        let mut waits = local.waits.borrow_mut();
-        let entry = waits.live.get_mut(&self.tag).unwrap();
-        match entry.result {
-            Some(n) if n < 0 => Poll::Ready(Err(io::Error::from_raw_os_error(-n))),
-            Some(_) => Poll::Ready(Ok(())),
-            None => {
-                entry.waker = Some(cx.waker().clone());
-                Poll::Pending
-            }
-        }
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.complete(cx).map_ok(drop)
     }
 }
