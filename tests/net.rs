@@ -225,3 +225,58 @@ fn receive_window_preserves_the_next_record() -> std::io::Result<()> {
         Ok(())
     })?
 }
+
+#[test]
+fn split_directions_return_buffers_on_errors_and_shutdown() -> std::io::Result<()> {
+    use bytes::{Bytes, BytesMut};
+    use std::{io, io::Read, time::Duration};
+    use stellio::{
+        Runtime,
+        net::{BufResult, TcpStream},
+    };
+
+    let listener = std::net::TcpListener::bind("[::1]:0")?;
+    let mut peer = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let (reader, writer) = TcpStream::from_std(listener.accept()?.0)?.into_split();
+    let mut home = Runtime::with_capacity(1)?;
+    let mut buf = BytesMut::with_capacity(128);
+    buf.extend_from_slice(b"prefix");
+    let address = buf.as_ptr();
+    let mut rx = reader.recv(buf);
+    home.block_on(async {
+        // keep a real receive outstanding while the write half sends FIN.
+        assert!(futures::poll!(&mut rx).is_pending());
+        let other = BytesMut::with_capacity(16);
+        let ptr = other.as_ptr();
+        let BufResult(result, other) = reader.recv_limit(other, 1).await;
+        // admission failure must preserve the original allocation too.
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        assert_eq!(ptr, other.as_ptr());
+        let BufResult(result, bytes) = writer.send(Bytes::from_static(b"x")).await;
+        // a completed single send returns the full source.
+        assert_eq!((result?, bytes.as_ref()), (1, &b"x"[..]));
+        writer.shutdown().await?;
+        let BufResult(result, bytes) = writer.send(bytes).await;
+        // EPIPE comes from a terminal kernel completion.
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(bytes.as_ref(), b"x");
+        let parts = vec![bytes, Bytes::from_static(b"tail")];
+        let BufResult(result, mut queue) = writer.send_vectored(parts.clone()).await;
+        // neither frame was accepted after the write half closed.
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(queue.parts(), &parts);
+
+        Ok::<_, io::Error>(())
+    })??;
+    let mut data = Vec::new();
+    peer.set_read_timeout(Some(Duration::from_secs(1)))?;
+    peer.read_to_end(&mut data)?;
+    // only the first send reached the peer.
+    assert_eq!(data, b"x");
+    home.shutdown()?;
+    let BufResult(result, buf) = Runtime::with_capacity(1)?.block_on(rx)?;
+    // a drained worker no longer holds the prefix or its spare tail.
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!((buf.as_ptr(), buf.as_ref()), (address, &b"prefix"[..]));
+    Ok(())
+}

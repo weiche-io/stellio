@@ -140,6 +140,12 @@ impl TcpStream {
         Ok(Self(Stream::new(stream)))
     }
 
+    /// give the receive and send directions to independent owners. both use
+    /// the same descriptor and worker. dropping a half does not send a FIN.
+    pub fn into_split(self) -> (Reader, Writer) {
+        (Reader(Self(self.0.clone())), Writer(self))
+    }
+
     /// wait for discarded operations to retire before handing off the stream.
     /// a live operation still owned by a caller returns ResourceBusy.
     pub async fn settle(&self) -> io::Result<()> {
@@ -303,6 +309,43 @@ impl TcpStream {
     /// [RelayPermit::relay] if you reserved a slot before connecting.
     pub async fn relay(self, upstream: Self) -> io::Result<RelayStats> {
         relay(self.into_std()?, upstream.into_std()?).await
+    }
+}
+
+/// the receive direction of a split TCP connection.
+#[derive(Debug)]
+pub struct Reader(TcpStream);
+
+impl Reader {
+    /// append one completion to the spare capacity of the supplied buffer.
+    pub fn recv(&self, buf: BytesMut) -> Recv {
+        self.0.recv(buf)
+    }
+
+    /// bound this receive without changing the buffer allocation.
+    pub fn recv_limit(&self, buf: BytesMut, limit: usize) -> Recv {
+        self.0.recv_limit(buf, limit)
+    }
+}
+
+/// the send direction of a split TCP connection.
+#[derive(Debug)]
+pub struct Writer(TcpStream);
+
+impl Writer {
+    /// return the original bytes and the completed prefix length.
+    pub fn send(&self, buf: Bytes) -> SendBytes {
+        self.0.send(buf)
+    }
+
+    /// send the whole queue, returning the unwritten suffix on error.
+    pub fn send_vectored(&self, parts: impl Into<SendQueue>) -> SendBatch {
+        self.0.send_vectored(parts)
+    }
+
+    /// send FIN without closing the receive direction.
+    pub fn shutdown(&self) -> impl Future<Output = io::Result<()>> + use<> {
+        self.0.shutdown(Shutdown::Write)
     }
 }
 
