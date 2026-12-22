@@ -8,8 +8,10 @@
 //!
 //! a pending operation never lends a caller's slice to the kernel.
 mod poll;
+mod transfer;
 mod udp;
 pub use self::poll::PollSocket;
+pub use self::transfer::{Recv, SendBatch, SendBytes};
 pub use self::udp::{Datagram, MultishotUdp, Transmit, UdpReceiver, UdpSocket};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -21,7 +23,7 @@ use std::rc::Rc;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::runtime::{
-    operation::{submit, wait},
+    operation::submit,
     request::{Message, Request},
 };
 use super::{Relay, RelayPermit, RelayStats, relay};
@@ -146,29 +148,8 @@ impl TcpStream {
     /// append one receive to the spare capacity of an owned buffer and return
     /// it with the number of new bytes. reserve space before calling. zero
     /// with a nonempty receive window indicates EOF.
-    pub fn recv(
-        &self,
-        buf: BytesMut,
-    ) -> impl Future<Output = io::Result<(BytesMut, usize)>> + use<> {
-        Self::receive(self.0.clone(), buf, false)
-    }
-
-    async fn receive(
-        socket: Rc<net::TcpStream>,
-        buf: BytesMut,
-        peek: bool,
-    ) -> io::Result<(BytesMut, usize)> {
-        if buf.len() == buf.capacity() {
-            return Ok((buf, 0));
-        }
-        let (Request::Recv(mut buf, _), n, _) =
-            submit(socket, Request::Recv(buf, peek), None).await?
-        else {
-            unreachable!()
-        };
-        // the terminal recv CQE initializes exactly n bytes of the spare tail.
-        unsafe { buf.set_len(buf.len() + n) };
-        Ok((buf, n))
+    pub fn recv(&self, buf: BytesMut) -> Recv {
+        Recv(submit(self.0.clone(), Request::Recv(buf, false), None))
     }
 
     /// peek without consuming bytes. the kernel waits for SO_RCVLOWAT before
@@ -185,7 +166,8 @@ impl TcpStream {
 
     async fn copy_into(&self, buf: &mut [u8], peek: bool) -> io::Result<usize> {
         let storage = BytesMut::with_capacity(buf.len());
-        let (bytes, n) = Self::receive(self.0.clone(), storage, peek).await?;
+        let (bytes, n) =
+            Recv(submit(self.0.clone(), Request::Recv(storage, peek), None)).await?;
         buf[..n].copy_from_slice(&bytes);
         Ok(n)
     }
@@ -205,22 +187,8 @@ impl TcpStream {
     }
 
     /// send an owned buffer and return it with the completed prefix length.
-    pub fn send(
-        &self,
-        buf: Bytes,
-    ) -> impl Future<Output = io::Result<(Bytes, usize)>> + use<> {
-        let socket = self.0.clone();
-        async move {
-            if buf.is_empty() {
-                return Ok((buf, 0));
-            }
-            let (Request::Send(buf), n, _) =
-                submit(socket, Request::Send(buf), None).await?
-            else {
-                unreachable!()
-            };
-            Ok((buf, n))
-        }
+    pub fn send(&self, buf: Bytes) -> SendBytes {
+        SendBytes(submit(self.0.clone(), Request::Send(buf), None))
     }
 
     /// copy a slice into a single owned send. a short completion is possible.
@@ -258,39 +226,11 @@ impl TcpStream {
 
     /// send a full batch without copying its contents. return the cleared vector
     /// for reuse. short completions advance through the original slices in order.
-    pub fn send_vectored(
-        &self,
-        mut parts: Vec<Bytes>,
-    ) -> impl Future<Output = io::Result<Vec<Bytes>>> + use<> {
-        let socket = self.0.clone();
-        async move {
-            parts.retain(|part| !part.is_empty());
-            let mut msg = Message::new(parts);
-            let mut first = 0;
-            while first < msg.parts.len() {
-                msg.prepare(first);
-                let (Request::Gather(done), mut n, _) =
-                    submit(socket.clone(), Request::Gather(msg), None).await?
-                else {
-                    unreachable!()
-                };
-                msg = done;
-                // a nonempty batch must make progress or fail.
-                if n == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
-                }
-                for part in &mut msg.parts[first..] {
-                    if n < part.len() {
-                        part.advance(n);
-                        break;
-                    }
-                    n -= part.len();
-                    first += 1;
-                }
-            }
-            msg.parts.clear();
-            Ok(msg.parts)
-        }
+    pub fn send_vectored(&self, mut parts: Vec<Bytes>) -> SendBatch {
+        parts.retain(|part| !part.is_empty());
+        let mut msg = Message::new(parts);
+        msg.prepare(0);
+        SendBatch::new(self.0.clone(), msg)
     }
 
     /// relay both streams, waiting for capacity in FIFO order. use
@@ -352,22 +292,5 @@ impl Session<TcpStream> {
     /// start forwarding both halves on the owning worker.
     pub fn relay(self) -> io::Result<Relay> {
         self.permit.relay(self.client, self.upstream)
-    }
-}
-
-async fn retry<T>(
-    socket: &Rc<impl AsRawFd + 'static>,
-    mask: i16,
-    mut attempt: impl FnMut() -> io::Result<T>,
-) -> io::Result<T> {
-    loop {
-        match attempt() {
-            // readiness may be stale. retry the actual operation after every wake.
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                wait(socket.clone(), mask).await?
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
     }
 }

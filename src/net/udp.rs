@@ -4,7 +4,7 @@ mod send;
 pub use receive::Datagram;
 pub use send::Transmit;
 
-use super::super::runtime::datagram::Receiver;
+use super::super::runtime::{datagram::Receiver, operation::wait};
 use std::cell::Cell;
 use std::future::poll_fn;
 use std::io;
@@ -15,8 +15,6 @@ use std::task::{Context, Poll, ready};
 
 use futures_channel::oneshot;
 use socket2::{Domain, Protocol, Socket, Type};
-
-use super::retry;
 
 struct Handle {
     socket: net::UdpSocket,
@@ -275,5 +273,22 @@ impl MultishotUdp {
             )
         };
         if ret < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }
+}
+
+async fn retry<T>(
+    socket: &Rc<impl AsRawFd + 'static>,
+    mask: i16,
+    mut attempt: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    loop {
+        match attempt() {
+            // readiness may be stale. retry the actual operation after every wake.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                wait(socket.clone(), mask).await?
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
     }
 }

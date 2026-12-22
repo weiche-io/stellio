@@ -7,7 +7,7 @@ fn concurrent_loopback() -> std::io::Result<()> {
 }
 
 #[test]
-fn poll_batches() -> std::io::Result<()> {
+fn tcp_command_batches() -> std::io::Result<()> {
     net::burst()
 }
 

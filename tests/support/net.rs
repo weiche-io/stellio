@@ -97,7 +97,7 @@ pub fn burst() -> Result<()> {
     runtime.block_on(async {
         let listener = listener()?;
         let address = addr(&listener, V6)?;
-        // exceed the poll submission batch and interleave connects and accepts.
+        // exceed the socket command batch and interleave connects and accepts.
         let tasks: Vec<_> = (0..96u8)
             .map(|n| {
                 spawn(async move {

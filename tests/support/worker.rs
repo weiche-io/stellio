@@ -115,7 +115,7 @@ fn borrowed_io_reports_shutdown_when_polled_again() -> io::Result<()> {
     let listener = stellio::net::TcpListener::bind("[::]:0".parse().unwrap())?;
     let mut accept = Box::pin(listener.accept());
     worker.block_on(async {
-        // leave a relay and a socket poll registered, with two FIFO waiters.
+        // leave a relay and an accept registered, with two FIFO waiters.
         assert!(futures::poll!(&mut running).is_pending());
         assert!(futures::poll!(&mut assigned).is_pending());
         assert!(futures::poll!(&mut queued).is_pending());

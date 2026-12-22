@@ -229,7 +229,7 @@ fn a_permit_stays_charged_until_the_cancelled_slot_drains() -> io::Result<()> {
 }
 
 #[test]
-fn submitted_socket_polls_progress_with_a_busy_ready_queue() -> io::Result<()> {
+fn submitted_accept_progresses_with_a_busy_ready_queue() -> io::Result<()> {
     for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
         let listener = stellio::net::TcpListener::bind("[::1]:0".parse().unwrap())?;
         Runtime::builder()
@@ -266,7 +266,7 @@ fn submitted_socket_polls_progress_with_a_busy_ready_queue() -> io::Result<()> {
 }
 
 #[test]
-fn setup_credit_survives_a_cancelled_socket_poll() -> io::Result<()> {
+fn setup_credit_survives_a_cancelled_send() -> io::Result<()> {
     let listener = std::net::TcpListener::bind("[::1]:0")?;
     let peer = std::net::TcpStream::connect(listener.local_addr()?)?;
     let socket = listener.accept()?.0;
@@ -282,10 +282,10 @@ fn setup_credit_survives_a_cancelled_socket_poll() -> io::Result<()> {
         let client = stellio::net::TcpStream::from_std(listener.accept()?.0)?;
         let setup = permit.bind(client)?.with_upstream(upstream);
         let mut prefix = Box::pin(setup.write_prefix(&bytes));
-        // keep polling until the receiver window closes and a poll is submitted.
+        // keep polling until the receiver window closes with a send in flight.
         assert!(timeout(Duration::from_millis(20), &mut prefix).await.is_err());
         drop(prefix);
-        // cancellation does not free the credit until the original poll retires.
+        // cancellation does not free the credit until the original send retires.
         assert_eq!(handle.capacity().running, 0);
         assert!(handle.try_reserve().is_none());
         timeout(Duration::from_secs(1), async {
