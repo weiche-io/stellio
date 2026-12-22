@@ -2,7 +2,7 @@
 //! ordinary futures are polled only in Rust, including on the BPF paths.
 mod capacity;
 pub mod datagram;
-pub use capacity::{Handle, Pressure, RelayPermit};
+pub use capacity::{Handle, Pressure, RelayPermit, RuntimeState};
 mod notify;
 mod pressure;
 
@@ -17,7 +17,7 @@ pub use self::task::{JoinError, Task, spawn, yield_now};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::rc::{Rc, Weak};
 use std::task::Poll;
 use std::time::Instant;
@@ -87,7 +87,7 @@ impl Local {
 
 /// a single-threaded `io_uring` runtime. construct it on the thread that will
 /// drive it. spawned tasks persist between calls to [Runtime::block_on] and
-/// are cancelled when the runtime is dropped.
+/// are cancelled on shutdown or a fatal driver error.
 ///
 /// dropping the runtime drives cancellation of outstanding multishot UDP
 /// receives without polling tasks. the drain has a one-second deadline.
@@ -110,18 +110,19 @@ impl Local {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub struct Runtime {
+    handle: Handle,
+    worker: Option<Worker>,
+}
+
+struct Worker {
     local: Rc<Local>,
     clock: Clock,
     monitor: pressure::Monitor,
-    capacity: usize,
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        self.local.handle.close();
-        // keep the clock and the issuer alive until the kernel releases UDP
-        // listeners. pool retirement still cancels requests on a broken ring.
-        let _ = self.drain_udp();
+        let _ = self.shutdown();
     }
 }
 
@@ -172,7 +173,7 @@ impl Runtime {
     /// # Ok(()) }
     /// ```
     pub fn handle(&self) -> Handle {
-        self.local.handle.clone()
+        self.handle.clone()
     }
 
     fn build(capacity: usize, index: Option<usize>) -> io::Result<Self> {
@@ -191,7 +192,7 @@ impl Runtime {
         let clock = Clock::new(&ready)?;
         let local = Rc::new(Local {
             pool: RefCell::new(pool),
-            handle,
+            handle: handle.clone(),
             waits: RefCell::default(),
             ready,
             next: Cell::default(),
@@ -199,26 +200,67 @@ impl Runtime {
             timers: RefCell::default(),
             relays: RefCell::default(),
         });
-        Ok(Self {
+        let worker = Worker {
             local,
             clock,
-            capacity,
             monitor: pressure::Monitor::default(),
-        })
+        };
+        Ok(Self { handle, worker: Some(worker) })
+    }
+
+    /// stop accepting work and release the worker without polling user tasks.
+    /// drain multishot UDP receives for up to one second. a failed drain
+    /// retires the ring and returns the error. repeated clean shutdowns succeed.
+    pub fn shutdown(&mut self) -> io::Result<()> {
+        // a failed issuer must never re-enter its ring or become closed.
+        let Some(mut worker) = self.worker.take() else {
+            return match self.handle.state() {
+                RuntimeState::Failed => Err(io::ErrorKind::BrokenPipe.into()),
+                _ => Ok(()),
+            };
+        };
+        self.handle.set_state(RuntimeState::Draining);
+        if let Err(error) = worker.drain_udp() {
+            // publish the failure before releasing application guards.
+            self.handle.set_state(RuntimeState::Failed);
+            return Err(error);
+        }
+        drop(worker);
+        self.handle.set_state(RuntimeState::Closed);
+        Ok(())
     }
 
     /// drive a borrowed root together with local tasks. the outer result
     /// reports ring or timer failures. user errors remain in the output.
+    /// a fatal driver error stops this worker. later calls after failure or
+    /// shutdown return [io::ErrorKind::BrokenPipe] without polling the root.
     pub fn block_on<F: Future>(&mut self, root: F) -> io::Result<F::Output> {
         // a nested driver would park the issuer of its parent's requests.
         if CURRENT.with_borrow(Weak::upgrade).is_some() {
             return Err(io::Error::other("nested stellio runtime"));
         }
-        let local = &self.local;
-        CURRENT.set(Rc::downgrade(local));
+        // a stopped runtime retains only its handle for diagnostics.
+        let worker = self.worker.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
+        CURRENT.set(Rc::downgrade(&worker.local));
+        // keep the issuer context alive through root destruction on failure.
+        let retired;
         let _enter = Enter;
+        let root = pin!(root);
+        let result = worker.drive(root);
+        if result.is_err() {
+            // close remote admission before retiring any descriptors or guards.
+            self.handle.set_state(RuntimeState::Failed);
+            retired = self.worker.take().unwrap();
+            retired.local.pool.borrow_mut().retire();
+        }
+        result
+    }
+}
+
+impl Worker {
+    fn drive<F: Future>(&mut self, mut root: Pin<&mut F>) -> io::Result<F::Output> {
+        let local = &self.local;
         self.monitor.reset(&mut self.clock.control.probe);
-        let mut root = pin!(root);
         let root_task = local.ready.schedule(local.id(), None);
 
         loop {
@@ -247,7 +289,7 @@ impl Runtime {
             let more =
                 local.waits.borrow_mut().prepare(&mut self.clock.control) || backlog;
             let active = udp
-                || local.pool.borrow().available() < self.capacity
+                || local.pool.borrow().available() < local.handle.capacity()
                 || local.waits.borrow().active();
             let Some(turn) = local.ready.prepare(active, more) else {
                 continue;

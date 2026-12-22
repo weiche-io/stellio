@@ -5,10 +5,24 @@ use asyncband::semaphore::Semaphore;
 use std::sync::{
     Arc, Mutex,
     atomic::{
-        AtomicUsize,
+        AtomicU8, AtomicUsize,
         Ordering::{Acquire, Relaxed, Release},
     },
 };
+
+/// lifecycle of a worker, observable through [Handle::state] after it stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RuntimeState {
+    /// the issuer can drive tasks and accept reservations.
+    Running,
+    /// admission has stopped while the issuer drains and releases resources.
+    Draining,
+    /// orderly shutdown completed.
+    Closed,
+    /// a driver failure stopped the issuer permanently.
+    Failed,
+}
 
 /// reserve TCP relay slots and inspect a [runtime](super::Runtime) from any thread.
 ///
@@ -22,7 +36,7 @@ struct State {
     driver: Driver,
     setup_error: Option<std::io::Error>,
     slots: Semaphore,
-    limit: AtomicUsize,
+    state: AtomicU8,
     running: AtomicUsize,
     // outside the reservation path. publish one consistent snapshot per window.
     sample: Mutex<Sample>,
@@ -36,11 +50,11 @@ struct State {
 pub struct Pressure {
     /// physical relay slots configured on the ring.
     pub capacity: usize,
-    /// current admission ceiling. zero after runtime drop.
+    /// current admission ceiling. zero once the worker stops accepting reservations.
     pub limit: usize,
     /// slots assigned to waiters, held by callers, running or draining.
     pub reserved: usize,
-    /// active relays awaiting their final completion. zero after runtime drop.
+    /// active relays awaiting completion. zero once the issuer stops.
     pub running: usize,
     /// peak number of tasks queued behind a polled task.
     pub ready: Option<usize>,
@@ -122,24 +136,36 @@ impl Handle {
             driver,
             setup_error,
             slots: Semaphore::new(capacity),
-            limit: capacity.into(),
+            state: AtomicU8::new(RuntimeState::Running as u8),
             running: 0.into(),
             sample: Mutex::default(),
         }))
     }
 
+    /// return the worker lifecycle even after its runtime has been dropped.
+    pub fn state(&self) -> RuntimeState {
+        use RuntimeState::*;
+        // the issuer only stores discriminants of this fieldless enum.
+        [Running, Draining, Closed, Failed][self.0.state.load(Acquire) as usize]
+    }
+
+    #[inline]
+    fn accepting(&self) -> bool {
+        self.0.state.load(Acquire) == RuntimeState::Running as u8
+    }
+
     /// reserve one relay slot without waiting.
-    /// returns `None` if all slots are reserved or the runtime has been dropped.
+    /// returns `None` if all slots are reserved or the worker is stopping.
     /// a slot assigned to a queued relay is already reserved before it wakes.
     #[inline]
     pub fn try_reserve(&self) -> Option<RelayPermit> {
         // probes through a stale handle must not inflate the draining count.
-        if self.0.limit.load(Acquire) == 0 {
+        if !self.accepting() {
             return None;
         }
         let slot = self.0.slots.try_acquire(1)?;
         // shutdown may have raced the acquisition of a newly returned slot.
-        if self.0.limit.load(Acquire) == 0 {
+        if !self.accepting() {
             return None;
         }
         // the handle keeps the semaphore alive. transfer the release to
@@ -150,9 +176,14 @@ impl Handle {
 
     // only the issuer waits. dropping the acquire future returns even a
     // slot assigned by a remote thread just before cancellation.
-    pub(super) async fn reserve(self) -> RelayPermit {
-        self.0.slots.acquire(1).await.forget();
-        RelayPermit { owner: self, guard: None }
+    pub(super) async fn reserve(self) -> std::io::Result<RelayPermit> {
+        let slot = self.0.slots.acquire(1).await;
+        // a borrowed waiter can outlive its issuer and resume elsewhere.
+        if !self.accepting() {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        slot.forget();
+        Ok(RelayPermit { owner: self, guard: None })
     }
 
     /// initial setup failure when the runtime had to fall back to [Driver::Splice].
@@ -165,11 +196,12 @@ impl Handle {
         let s = &self.0;
         let sample = *s.sample.lock().unwrap();
         let fresh = sample.fresh();
+        let accepting = self.accepting();
         Pressure {
             capacity: s.capacity,
-            limit: s.limit.load(Acquire),
+            limit: if accepting { s.capacity } else { 0 },
             reserved: s.capacity - s.slots.available_permits(),
-            running: s.running.load(Relaxed),
+            running: if accepting { s.running.load(Relaxed) } else { 0 },
             ready: fresh.then_some(sample.ready),
             delay_us: fresh.then_some(sample.delay_us),
             stalled: fresh.then_some(sample.stalled),
@@ -194,11 +226,10 @@ impl Handle {
         self.0.running.fetch_sub(1, Relaxed);
     }
 
-    pub(super) fn close(&self) {
-        // retiring the ring bypasses complete() for any remaining relays.
-        self.0.running.store(0, Relaxed);
-        // keep outstanding permits visible to pressure until their owners drop.
-        self.0.limit.store(0, Release);
+    // the same store closes admission and changes the reported limit.
+    // external permits remain charged until their owners release them.
+    pub(super) fn set_state(&self, state: RuntimeState) {
+        self.0.state.store(state as u8, Release);
     }
 
     pub(super) fn capacity(&self) -> usize {

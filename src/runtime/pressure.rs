@@ -123,7 +123,7 @@ impl Monitor {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Driver;
+    use super::super::{Driver, RuntimeState};
     use super::*;
 
     #[test]
@@ -186,7 +186,7 @@ mod tests {
         }
         let permits: Vec<_> = (0..4).map(|_| handle.try_reserve().unwrap()).collect();
         assert!(handle.try_reserve().is_none());
-        handle.close();
+        handle.set_state(RuntimeState::Closed);
         drop(permits);
         // a delayed publication cannot grant a permit after shutdown.
         m.sample.at = Some(Instant::now() - STALE - PERIOD);

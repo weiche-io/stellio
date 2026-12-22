@@ -78,7 +78,7 @@ impl Pool {
         Ok((fd, &mut self.streams))
     }
 
-    fn retire(&mut self) {
+    pub fn retire(&mut self) {
         if let Ok((fd, streams)) = self.udp() {
             streams.quiesce(fd);
         }
@@ -140,18 +140,6 @@ impl Pool {
     }
 
     pub fn turn(
-        &mut self,
-        control: &mut Control,
-    ) -> io::Result<Option<(u64, io::Result<RelayStats>)>> {
-        let result = self.advance(control);
-        // a failed submission or unknown buffer cursor prevents slot reuse.
-        if result.is_err() {
-            self.retire();
-        }
-        result
-    }
-
-    fn advance(
         &mut self,
         control: &mut Control,
     ) -> io::Result<Option<(u64, io::Result<RelayStats>)>> {

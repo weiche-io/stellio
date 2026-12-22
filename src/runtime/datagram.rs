@@ -14,7 +14,7 @@ use io_uring::cqueue;
 
 use self::buffers::Buffers;
 use super::super::{Control, Interest, Packet, UDP_TAG, uring};
-use super::{Local, Runtime, current};
+use super::{Local, Worker, current};
 
 #[derive(PartialEq)]
 enum State {
@@ -143,7 +143,7 @@ impl Streams {
     }
 }
 
-impl Runtime {
+impl Worker {
     pub(super) fn drain_udp(&mut self) -> io::Result<()> {
         let mut pool = self.local.pool.borrow_mut();
         if pool.streams.armed == 0 {
@@ -154,7 +154,11 @@ impl Runtime {
         // list after sync cancel. drive the ring without polling user futures.
         // a missing completion on a failed ring must not hang the destructor.
         let deadline = Instant::now() + Duration::from_secs(1);
-        while pool.streams.armed != 0 && Instant::now() < deadline {
+        while pool.streams.armed != 0 {
+            // report a forced retirement to explicit shutdown callers.
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             let (_, more) = pool.streams.prepare(&mut self.clock.control);
             self.clock.arm(Some(deadline), more)?;
             let control = &mut self.clock.control;

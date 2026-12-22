@@ -79,8 +79,8 @@ use std::io;
 pub use self::multishot::BufferStats;
 pub use self::pool::Driver;
 pub use self::runtime::{
-    Admission, Handle, JoinError, Pressure, RelayPermit, Runtime, Task, relay, spawn,
-    time, yield_now,
+    Admission, Handle, JoinError, Pressure, RelayPermit, Runtime, RuntimeState, Task,
+    relay, spawn, time, yield_now,
 };
 
 /// return `true` when `error` represents an expected TCP peer close during I/O

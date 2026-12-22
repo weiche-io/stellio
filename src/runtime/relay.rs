@@ -100,7 +100,7 @@ impl Drop for Request {
 /// waits in FIFO order if the ring is at capacity. cancelling an active relay
 /// shuts down both sockets. do not perform concurrent I/O on these streams.
 pub async fn relay(client: TcpStream, upstream: TcpStream) -> Result<RelayStats> {
-    let permit = Handle::current().reserve().await;
+    let permit = Handle::current().reserve().await?;
     let (request, _) = permit.admit(client, upstream)?;
     request.await
 }
