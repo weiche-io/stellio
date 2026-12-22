@@ -216,7 +216,7 @@ impl Future for Submission {
             // for a peek that would otherwise wait for the low watermark.
             if matches!(&request, Request::Recv(buf, _) if buf.len() == buf.capacity())
                 || matches!(&request, Request::Send(buf) if buf.is_empty())
-                || matches!(&request, Request::Gather(msg) if msg.parts.is_empty())
+                || matches!(&request, Request::Gather(msg) if msg.is_empty())
             {
                 return Poll::Ready(Ok((request, 0, permit.take())));
             }

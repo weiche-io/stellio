@@ -8,6 +8,8 @@
 //!
 //! a pending operation never lends a caller's slice to the kernel.
 mod poll;
+mod queue;
+pub use queue::SendQueue;
 mod transfer;
 mod udp;
 pub use self::poll::PollSocket;
@@ -24,7 +26,7 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
 use super::runtime::{
     operation::{shared, submit},
-    request::{Message, Request},
+    request::Request,
     socket::Stream,
 };
 use super::{Relay, RelayPermit, RelayStats, relay};
@@ -233,13 +235,12 @@ impl TcpStream {
         Ok(permit)
     }
 
-    /// send a full batch without copying its contents. return the cleared vector
-    /// for reuse. short completions advance through the original slices in order.
-    pub fn send_vectored(&self, mut parts: Vec<Bytes>) -> SendBatch {
-        parts.retain(|part| !part.is_empty());
-        let mut msg = Message::new(parts);
-        msg.prepare(0);
-        SendBatch::new(self.0.clone(), msg)
+    /// send a full batch without copying its contents. reuse the returned
+    /// [SendQueue] for the next batch, including its scatter metadata.
+    pub fn send_vectored(&self, parts: impl Into<SendQueue>) -> SendBatch {
+        let mut queue = parts.into();
+        queue.prepare();
+        SendBatch::new(self.0.clone(), queue)
     }
 
     /// relay both streams, waiting for capacity in FIFO order. use

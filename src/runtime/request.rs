@@ -1,5 +1,5 @@
 //! each request owns all memory reachable from its SQE until the terminal CQE.
-use super::super::command::PEEK;
+use super::super::{command::PEEK, net::SendQueue};
 use bytes::{Bytes, BytesMut};
 use io_uring::opcode as op;
 use socket2::SockAddr;
@@ -12,34 +12,7 @@ pub enum Request {
     Shutdown(u32),
     Recv(BytesMut, bool),
     Send(Bytes),
-    Gather(Box<Message>),
-}
-
-// the header and iovecs must stay at stable addresses across table growth.
-pub struct Message {
-    header: libc::msghdr,
-    vectors: Vec<libc::iovec>,
-    pub parts: Vec<Bytes>,
-}
-
-impl Message {
-    pub fn new(parts: Vec<Bytes>) -> Box<Self> {
-        // no ancillary data, destination address or flags on a connected stream.
-        let header = unsafe { std::mem::zeroed() };
-        Box::new(Self { header, vectors: Vec::new(), parts })
-    }
-
-    pub fn prepare(&mut self, first: usize) {
-        self.vectors.clear();
-        self.vectors.extend(self.parts[first..].iter().take(64).map(|bytes| {
-            libc::iovec {
-                iov_base: bytes.as_ptr().cast_mut().cast(),
-                iov_len: bytes.len(),
-            }
-        }));
-        self.header.msg_iov = self.vectors.as_mut_ptr();
-        self.header.msg_iovlen = self.vectors.len();
-    }
+    Gather(SendQueue),
 }
 
 impl Request {
@@ -52,6 +25,7 @@ impl Request {
             Self::Recv(_, true) => PEEK,
             Self::Recv(_, false) => op::Recv::CODE,
             Self::Send(_) => op::Send::CODE,
+            Self::Gather(queue) if queue.single() => op::Send::CODE,
             Self::Gather(_) => op::SendMsg::CODE,
         }
     }
@@ -68,7 +42,7 @@ impl Request {
             Self::Send(buf) => {
                 (buf.len().min(i32::MAX as usize) as u32, buf.as_ptr() as u64)
             }
-            Self::Gather(msg) => (1, (&raw const msg.header) as u64),
+            Self::Gather(queue) => queue.args(),
         }
     }
 }

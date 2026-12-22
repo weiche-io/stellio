@@ -2,10 +2,11 @@
 //! without boxing a future for each TCP completion.
 use super::super::runtime::{
     operation::{Submission, submit},
-    request::{Message, Request},
+    request::Request,
     socket::Stream,
 };
-use bytes::{Buf, Bytes, BytesMut};
+use super::SendQueue;
+use bytes::{Bytes, BytesMut};
 use std::{
     io,
     pin::Pin,
@@ -46,46 +47,44 @@ impl Future for SendBytes {
 
 /// ordered gather writes. each short completion advances the slice cursor.
 pub struct SendBatch {
-    socket: Rc<Stream>,
-    first: usize,
+    socket: Option<Rc<Stream>>,
+    sent: usize,
     pending: Submission,
 }
 
 impl SendBatch {
-    pub(super) fn new(socket: Rc<Stream>, msg: Box<Message>) -> Self {
-        let pending = submit(socket.clone(), Request::Gather(msg), None);
-        Self { socket, first: 0, pending }
+    pub(super) fn new(socket: Rc<Stream>, queue: SendQueue) -> Self {
+        let pending = submit(socket.clone(), Request::Gather(queue), None);
+        Self { socket: Some(socket), sent: 0, pending }
+    }
+
+    /// bytes confirmed by terminal CQEs so far, including before a later error.
+    pub fn sent(&self) -> usize {
+        self.sent
     }
 }
 
 impl Future for SendBatch {
-    type Output = io::Result<Vec<Bytes>>;
+    type Output = io::Result<SendQueue>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         loop {
-            let (Request::Gather(mut msg), mut n, _) =
+            let (Request::Gather(mut queue), n, _) =
                 ready!(Pin::new(&mut self.pending).poll(cx))?
             else {
                 unreachable!()
             };
-            // zero on nonempty output cannot advance the cursor.
-            if n == 0 && !msg.parts.is_empty() {
-                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            self.sent += n;
+            queue.advance(n)?;
+            if queue.is_empty() {
+                self.socket = None;
+                return Poll::Ready(Ok(queue));
             }
-            for part in &mut msg.parts[self.first..] {
-                if n < part.len() {
-                    part.advance(n);
-                    break;
-                }
-                n -= part.len();
-                self.first += 1;
-            }
-            if self.first == msg.parts.len() {
-                msg.parts.clear();
-                return Poll::Ready(Ok(msg.parts));
-            }
-            msg.prepare(self.first);
-            self.pending = submit(self.socket.clone(), Request::Gather(msg), None);
+            self.pending = submit(
+                self.socket.as_ref().unwrap().clone(),
+                Request::Gather(queue),
+                None,
+            );
         }
     }
 }
