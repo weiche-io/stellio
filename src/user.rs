@@ -2,12 +2,12 @@
 
 use std::io;
 
-use io_uring::opcode::{AsyncCancel, PollAdd, RecvMsgMulti, Shutdown, Splice};
+use io_uring::opcode::{AsyncCancel, PollAdd, Shutdown, Splice};
 use io_uring::{IoUring, cqueue, squeue::Entry, types::Fd};
 
 use super::splice::{Batch, Engine, Lane};
 use super::{
-    CONTROL_TAG, Control, Event, MAX_RELAYS, POLL_CANCEL, UDP_TAG,
+    CONTROL_TAG, Control, Event, MAX_RELAYS, POLL_CANCEL, command,
     driver::{Starts, Turn},
 };
 
@@ -158,18 +158,7 @@ impl Engine for User {
         while control.count != 0 {
             control.count -= 1;
             let wait = control.polls[control.count as usize];
-            let (op, tag) = if wait.fd < 0 {
-                (AsyncCancel::new(wait.tag).build(), POLL_CANCEL)
-            } else if wait.tag & UDP_TAG != 0 {
-                let recv = RecvMsgMulti::new(
-                    Fd(wait.fd),
-                    wait.msg as *const libc::msghdr,
-                    wait.mask as u16,
-                );
-                (recv.build(), wait.tag)
-            } else {
-                (PollAdd::new(Fd(wait.fd), wait.mask).build(), wait.tag)
-            };
+            let (op, tag) = wait.submission();
             Self::queue(&mut self.ring, op, tag)?;
         }
         for id in starts {
@@ -193,7 +182,7 @@ impl User {
                 if cqe.user_data() >= POLL_CANCEL {
                     control
                         .probe
-                        .consume(cqe.user_data() & UDP_TAG != 0 && cqe.result() > 0);
+                        .consume(command::payload(cqe.user_data()) && cqe.result() > 0);
                     control.events[control.received as usize] = Event {
                         tag: cqe.user_data(),
                         result: cqe.result(),

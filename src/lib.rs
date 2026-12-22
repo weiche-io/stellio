@@ -65,6 +65,7 @@
 compile_error!("stellio requires linux io_uring");
 
 mod bpf;
+mod command;
 mod driver;
 pub mod host;
 mod multishot;

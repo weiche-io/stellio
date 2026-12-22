@@ -1,4 +1,5 @@
 #include <linux/errno.h>
+#include <linux/fcntl.h>
 #include <linux/io_uring.h>
 #include <linux/poll.h>
 #include <bpf/bpf_helpers.h>
@@ -30,6 +31,19 @@ const volatile struct layout {
 #define POLL_CANCEL (CONTROL_TAG + 2)
 #define UDP_TAG (1ULL << 63)
 #define POLL_BATCH 16
+/* upper tag byte mirrors command.rs. Linux socket flags for the BPF target */
+#define TCP_PEEK 127
+#define TCP_MSG_PEEK 2
+#define TCP_MSG_NOSIGNAL 0x4000
+
+static __always_inline int payload_tag(__u64 tag)
+{
+	__u8 op = tag >> 56;
+
+	return (tag & UDP_TAG) || op == IORING_OP_RECV ||
+		op == IORING_OP_SEND || op == IORING_OP_SENDMSG;
+}
+
 struct interest {
 	__u64 tag;
 	__s32 fd;
@@ -165,11 +179,44 @@ static __always_inline int control_step(struct control *c, struct iou_ctx *ring,
 			};
 		} else {
 			*sq = (struct io_uring_sqe) {
-				.opcode = IORING_OP_POLL_ADD,
 				.fd = p->fd,
-				.poll_events = p->mask,
 				.user_data = p->tag,
 			};
+			/* only these commands may carry a userspace pointer */
+			switch (p->tag >> 56) {
+			case IORING_OP_ACCEPT:
+				sq->opcode = IORING_OP_ACCEPT;
+				sq->accept_flags = O_CLOEXEC;
+				break;
+			case IORING_OP_CONNECT:
+				sq->opcode = IORING_OP_CONNECT;
+				sq->addr = p->msg;
+				sq->off = p->mask;
+				break;
+			case IORING_OP_SHUTDOWN:
+				sq->opcode = IORING_OP_SHUTDOWN;
+				sq->len = p->mask;
+				break;
+			case TCP_PEEK:
+				sq->ioprio = IORING_RECVSEND_POLL_FIRST;
+				sq->msg_flags = TCP_MSG_PEEK;
+				__attribute__((fallthrough));
+			case IORING_OP_RECV:
+				sq->opcode = IORING_OP_RECV;
+				sq->addr = p->msg;
+				sq->len = p->mask;
+				break;
+			case IORING_OP_SEND:
+			case IORING_OP_SENDMSG:
+				sq->opcode = p->tag >> 56;
+				sq->addr = p->msg;
+				sq->len = p->mask;
+				sq->msg_flags = TCP_MSG_NOSIGNAL;
+				break;
+			default:
+				sq->opcode = IORING_OP_POLL_ADD;
+				sq->poll_events = p->mask;
+			}
 		}
 		/* an unsubmitted poll would leave the owning task asleep */
 		if (bpf_io_uring_submit_sqes(ring, 1) != 1)
@@ -193,7 +240,7 @@ static __always_inline int control_step(struct control *c, struct iou_ctx *ring,
 		};
 		c->received = n + 1;
 		++*head;
-		consumed(c, (event->user_data & UDP_TAG) && event->res > 0);
+		consumed(c, payload_tag(event->user_data) && event->res > 0);
 		wait->cq_wait_idx = *head;
 		if (n + 1 == POLL_BATCH || n + 1 == c->limit || exhausted(c))
 			return IOU_LOOP_STOP;
