@@ -8,8 +8,8 @@ use std::ptr::{self, NonNull};
 use libbpf_sys as bpf;
 use linux_raw_sys::io_uring as uring;
 
-use super::splice::Batch;
-use super::{MAX_RELAYS, Scheduler};
+use super::splice::{Batch, Engine};
+use super::{MAX_RELAYS, pool::Starts};
 
 const OBJECT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/flow.bpf.o"));
 // linux 7.3 UAPI, missing from linux-raw-sys 0.12
@@ -180,7 +180,7 @@ impl<T, Extra> Ring<State<T, Extra>> {
     pub fn turn(
         &mut self,
         control: &mut super::Control,
-        starts: super::pool::Starts<'_>,
+        starts: Starts<'_>,
     ) -> io::Result<(u64, Option<usize>)> {
         let state = self.state();
         // the kernel pops from the end. all seeds run before CQ processing.
@@ -207,37 +207,29 @@ impl<T, Extra> Ring<State<T, Extra>> {
 
 pub struct Bpf(Ring<State<Batch>>);
 
-impl Bpf {
-    pub fn new() -> io::Result<Self> {
+impl Engine for Bpf {
+    const WINDOW: u32 = 65536;
+
+    fn new(_capacity: usize) -> io::Result<Self> {
         // the state mirrors the flow scheduler, with at most two live branches per slot.
         unsafe {
             Ring::load(OBJECT, 2 * MAX_RELAYS as u32, MAX_RELAYS as u32, 0).map(Self)
         }
     }
-}
 
-impl Scheduler for Bpf {
     fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
         use std::os::fd::AsFd;
         self.0.fd().as_fd()
     }
 
-    fn progress(&mut self, id: usize) -> super::RelayProgress {
-        self.0.state().slots[id].progress()
-    }
-
-    fn schedule(&mut self, id: usize, batch: Batch) {
-        self.0.state().slots[id] = batch;
-    }
-
-    fn report(&mut self, id: usize) -> io::Result<super::RelayStats> {
-        self.0.state().slots[id].report()
+    fn batch(&mut self, id: usize) -> &mut Batch {
+        &mut self.0.state().slots[id]
     }
 
     fn turn(
         &mut self,
         control: &mut super::Control,
-        starts: super::pool::Starts<'_>,
+        starts: Starts<'_>,
     ) -> io::Result<(u64, Option<usize>)> {
         self.0.turn(control, starts)
     }

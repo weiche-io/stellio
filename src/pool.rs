@@ -4,7 +4,7 @@ use std::io;
 use std::net::{Shutdown, TcpStream};
 
 use super::runtime::datagram::Streams;
-use super::{Control, RelayProgress, RelayStats, driver::Backend, splice::Batch};
+use super::{Control, RelayProgress, RelayStats, driver::Backend};
 
 // the pool owns admission order. each driver receives only this turn's
 // FIFO prefix and must start both directions before servicing completions.
@@ -13,7 +13,6 @@ pub type Starts<'a> = vec_deque::Drain<'a, u32>;
 struct Pending {
     key: u64,
     streams: [TcpStream; 2],
-    _pipes: Option<[(io::PipeReader, io::PipeWriter); 2]>,
     before: u64,
 }
 
@@ -41,7 +40,7 @@ impl Pool {
 
     pub fn udp(&mut self) -> io::Result<(std::os::fd::BorrowedFd<'_>, &mut Streams)> {
         let fd = match &self.backend {
-            Some(Backend::Splice(driver, _)) => driver.fd(),
+            Some(Backend::Splice(driver)) => driver.fd(),
             Some(Backend::Multishot(driver)) => driver.fd(),
             None => return Err(io::Error::other("ring retired")),
         };
@@ -68,23 +67,15 @@ impl Pool {
     ) -> io::Result<usize> {
         // do not change socket flags or touch a live buffer group on overflow.
         let id = *self.free.last().ok_or(io::ErrorKind::WouldBlock)?;
-        let pipes = match self.backend()? {
-            Backend::Multishot(driver) => {
-                driver.schedule(id, &client, &upstream);
-                None
-            }
-            Backend::Splice(driver, window) => {
-                let (batch, pipes) = Batch::new(&client, &upstream, *window)?;
-                driver.schedule(id, batch);
-                Some(pipes)
-            }
-        };
+        match self.backend()? {
+            Backend::Multishot(driver) => driver.schedule(id, &client, &upstream),
+            Backend::Splice(driver) => driver.admit(id, &client, &upstream)?,
+        }
         self.free.pop();
         self.starts.push_back(id as u32);
         self.slots[id] = Some(Pending {
             key,
             streams: [client, upstream],
-            _pipes: pipes,
             before: self.enters,
         });
         Ok(id)
@@ -96,7 +87,7 @@ impl Pool {
 
     pub fn progress(&mut self, id: usize) -> io::Result<RelayProgress> {
         Ok(match self.backend()? {
-            Backend::Splice(driver, _) => driver.progress(id),
+            Backend::Splice(driver) => driver.progress(id),
             Backend::Multishot(driver) => driver.progress(id),
         })
     }
@@ -128,14 +119,14 @@ impl Pool {
             .as_mut()
             .ok_or_else(|| io::Error::other("ring retired"))?;
         let (enters, completed) = match backend {
-            Backend::Splice(driver, _) => driver.turn(control, starts)?,
+            Backend::Splice(driver) => driver.turn(control, starts)?,
             Backend::Multishot(driver) => driver.turn(control, starts)?,
         };
         self.enters += enters;
         // control wakes and budget exits do not release a relay.
         let Some(id) = completed else { return Ok(None) };
         let report = match backend {
-            Backend::Splice(driver, _) => driver.report(id),
+            Backend::Splice(driver) => driver.report(id),
             Backend::Multishot(driver) => driver.report(id)?,
         };
         let pending = self.slots[id].take().unwrap();

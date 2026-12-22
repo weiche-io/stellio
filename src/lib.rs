@@ -74,8 +74,8 @@ mod splice;
 mod uring;
 mod user;
 
-use self::splice::Batch;
 use std::io;
+use std::net::TcpStream;
 
 pub use self::driver::Driver;
 pub use self::multishot::BufferStats;
@@ -189,7 +189,12 @@ trait Scheduler {
         control: &mut Control,
         starts: pool::Starts<'_>,
     ) -> io::Result<(u64, Option<usize>)>;
-    fn schedule(&mut self, id: usize, batch: Batch);
+    fn admit(
+        &mut self,
+        id: usize,
+        client: &TcpStream,
+        upstream: &TcpStream,
+    ) -> io::Result<()>;
     fn progress(&mut self, id: usize) -> RelayProgress;
     fn report(&mut self, id: usize) -> io::Result<RelayStats>;
 }

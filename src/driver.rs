@@ -1,7 +1,9 @@
 //! choose and open the worker's ring once, before admitting any work.
 use std::io;
 
-use super::{MAX_RELAYS, Scheduler, bpf::Bpf, multishot::Multishot, user::User};
+use super::{
+    MAX_RELAYS, Scheduler, bpf::Bpf, multishot::Multishot, splice::Splice, user::User,
+};
 
 /// the TCP relay driver selected at worker startup. inspect [super::Pressure::driver]
 /// to see which one is running after any fallback.
@@ -22,7 +24,7 @@ pub enum Driver {
 }
 
 pub enum Backend {
-    Splice(Box<dyn Scheduler>, u32),
+    Splice(Box<dyn Scheduler>),
     Multishot(Multishot),
 }
 
@@ -36,8 +38,8 @@ impl Driver {
 
     fn open(self, capacity: usize) -> io::Result<Backend> {
         Ok(match self {
-            Self::Splice => Backend::Splice(Box::new(User::new()?), 4096),
-            Self::BpfSplice => Backend::Splice(Box::new(Bpf::new()?), 65536),
+            Self::Splice => Backend::Splice(Box::new(Splice::<User>::new(capacity)?)),
+            Self::BpfSplice => Backend::Splice(Box::new(Splice::<Bpf>::new(capacity)?)),
             Self::Multishot => Backend::Multishot(Multishot::new(capacity)?),
         })
     }

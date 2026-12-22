@@ -5,8 +5,10 @@ use std::io;
 use io_uring::opcode::{AsyncCancel, PollAdd, RecvMsgMulti, Shutdown, Splice};
 use io_uring::{IoUring, cqueue, squeue::Entry, types::Fd};
 
-use super::splice::{Batch, Lane};
-use super::{CONTROL_TAG, Control, Event, MAX_RELAYS, POLL_CANCEL, Scheduler, UDP_TAG};
+use super::splice::{Batch, Engine, Lane};
+use super::{
+    CONTROL_TAG, Control, Event, MAX_RELAYS, POLL_CANCEL, UDP_TAG, pool::Starts,
+};
 
 pub struct User {
     ring: IoUring,
@@ -17,22 +19,6 @@ pub struct User {
 }
 
 impl User {
-    pub fn new() -> io::Result<Self> {
-        // allow two tags per relay plus the runtime wake and deadline polls.
-        let ring = IoUring::builder()
-            .setup_single_issuer()
-            .setup_defer_taskrun()
-            .setup_taskrun_flag()
-            .setup_no_sqarray()
-            .build(2 * MAX_RELAYS as u32 + 2)?;
-        Ok(Self {
-            ring,
-            slots: vec![Batch::default(); MAX_RELAYS],
-            done: None,
-            deferred: None,
-        })
-    }
-
     fn queue(ring: &mut IoUring, entry: Entry, tag: u64) -> io::Result<()> {
         // the issuer retains socket descriptors and recvmsg storage
         // through the terminal CQE, including a racing cancellation.
@@ -131,25 +117,39 @@ impl Lane {
 
 const CANCEL: u64 = 2;
 
-impl Scheduler for User {
+impl Engine for User {
+    const WINDOW: u32 = 4096;
+
+    fn new(capacity: usize) -> io::Result<Self> {
+        // allow two tags per relay plus the runtime wake and deadline polls.
+        let ring = IoUring::builder()
+            .setup_single_issuer()
+            .setup_defer_taskrun()
+            .setup_taskrun_flag()
+            .setup_no_sqarray()
+            .build(2 * MAX_RELAYS as u32 + 2)?;
+        Ok(Self {
+            ring,
+            slots: vec![Batch::default(); capacity],
+            done: None,
+            deferred: None,
+        })
+    }
+
     fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
         use std::os::fd::{AsRawFd, BorrowedFd};
         // the borrow cannot outlive this driver's IoUring.
         unsafe { BorrowedFd::borrow_raw(self.ring.as_raw_fd()) }
     }
 
-    fn progress(&mut self, id: usize) -> super::RelayProgress {
-        self.slots[id].progress()
-    }
-
-    fn schedule(&mut self, id: usize, batch: Batch) {
-        self.slots[id] = batch;
+    fn batch(&mut self, id: usize) -> &mut Batch {
+        &mut self.slots[id]
     }
 
     fn turn(
         &mut self,
         control: &mut Control,
-        starts: super::pool::Starts<'_>,
+        starts: Starts<'_>,
     ) -> io::Result<(u64, Option<usize>)> {
         for (i, &fd) in control.fd.iter().enumerate() {
             // polls are one-shot. a live one still references this descriptor.
@@ -183,10 +183,6 @@ impl Scheduler for User {
         control.probe.left =
             self.ring.completion().len() as u32 + u32::from(self.deferred.is_some());
         Ok((enters, self.done.take()))
-    }
-
-    fn report(&mut self, id: usize) -> io::Result<super::RelayStats> {
-        self.slots[id].report()
     }
 }
 
@@ -285,7 +281,7 @@ mod tests {
 
     #[test]
     fn return_polls_before_the_following_interrupt() -> io::Result<()> {
-        let mut user = User::new()?;
+        let mut user = User::new(1)?;
         let mut starts = std::collections::VecDeque::new();
         let socket = std::net::UdpSocket::bind("[::1]:0")?;
         // preload a deterministic CQ prefix. a writable socket completes

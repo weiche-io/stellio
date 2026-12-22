@@ -3,7 +3,7 @@ use std::io;
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 
-use super::{RelayProgress, RelayStats};
+use super::{Control, RelayProgress, RelayStats, Scheduler, pool::Starts};
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -48,21 +48,6 @@ pub struct Batch {
 }
 
 impl Batch {
-    pub fn new(
-        client: &TcpStream,
-        upstream: &TcpStream,
-        window: u32,
-    ) -> io::Result<(Self, [Pipe; 2])> {
-        client.set_nonblocking(true)?;
-        upstream.set_nonblocking(true)?;
-        let pipes = [io::pipe()?, io::pipe()?];
-        let branches = [
-            Lane::new(client, upstream, &pipes[0], window),
-            Lane::new(upstream, client, &pipes[1], window),
-        ];
-        Ok((Self { branches, cancel: 0 }, pipes))
-    }
-
     pub fn failed(&self) -> Option<i32> {
         self.branches.iter().find(|p| p.error < 0).map(|p| -p.error)
     }
@@ -72,7 +57,7 @@ impl Batch {
             && self.branches.iter().any(|p| p.buffered > 0 && p.polling != 0)
     }
 
-    pub fn progress(&self) -> RelayProgress {
+    fn progress(&self) -> RelayProgress {
         let [up, down] = &self.branches;
         RelayProgress {
             backpressured: self.blocked(),
@@ -87,7 +72,7 @@ impl Batch {
         }
     }
 
-    pub fn report(&self) -> io::Result<RelayStats> {
+    fn report(&self) -> io::Result<RelayStats> {
         // keep the first socket error across cancellation of its sibling.
         if let Some(errno) = self.failed() {
             return Err(io::Error::from_raw_os_error(errno));
@@ -102,5 +87,75 @@ impl Batch {
             write_waits: up.write_waits + down.write_waits,
             multishot: None,
         })
+    }
+}
+
+// user space and BPF drive the same batches in different storage.
+pub trait Engine: Sized {
+    const WINDOW: u32;
+
+    fn new(capacity: usize) -> io::Result<Self>;
+    fn fd(&self) -> std::os::fd::BorrowedFd<'_>;
+    fn batch(&mut self, id: usize) -> &mut Batch;
+    fn turn(
+        &mut self,
+        control: &mut Control,
+        starts: Starts<'_>,
+    ) -> io::Result<(u64, Option<usize>)>;
+}
+
+pub struct Splice<E> {
+    // on early exit retire the ring before dropping its pipe descriptors.
+    engine: E,
+    pipes: Vec<Option<[Pipe; 2]>>,
+}
+
+impl<E: Engine> Splice<E> {
+    pub fn new(capacity: usize) -> io::Result<Self> {
+        Ok(Self {
+            engine: E::new(capacity)?,
+            pipes: (0..capacity).map(|_| None).collect(),
+        })
+    }
+}
+
+impl<E: Engine> Scheduler for Splice<E> {
+    fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.engine.fd()
+    }
+
+    fn admit(
+        &mut self,
+        id: usize,
+        client: &TcpStream,
+        upstream: &TcpStream,
+    ) -> io::Result<()> {
+        client.set_nonblocking(true)?;
+        upstream.set_nonblocking(true)?;
+        let pipes = [io::pipe()?, io::pipe()?];
+        let branches = [
+            Lane::new(client, upstream, &pipes[0], E::WINDOW),
+            Lane::new(upstream, client, &pipes[1], E::WINDOW),
+        ];
+        *self.engine.batch(id) = Batch { branches, cancel: 0 };
+        self.pipes[id] = Some(pipes);
+        Ok(())
+    }
+
+    fn progress(&mut self, id: usize) -> RelayProgress {
+        self.engine.batch(id).progress()
+    }
+
+    fn turn(
+        &mut self,
+        control: &mut Control,
+        starts: Starts<'_>,
+    ) -> io::Result<(u64, Option<usize>)> {
+        self.engine.turn(control, starts)
+    }
+
+    fn report(&mut self, id: usize) -> io::Result<RelayStats> {
+        self.pipes[id] = None;
+        self.engine.batch(id).report()
     }
 }
