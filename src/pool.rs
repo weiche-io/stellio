@@ -152,15 +152,10 @@ impl Pool {
         };
         self.enters += enters;
         // control wakes and budget exits do not release a relay.
-        if !completed {
-            return Ok(None);
-        }
-        let (id, report) = match self.backend()? {
-            Backend::Splice(driver, _) => {
-                let (id, batch) = driver.pop();
-                (id, batch.report())
-            }
-            Backend::Multishot(driver) => driver.pop()?,
+        let Some(id) = completed else { return Ok(None) };
+        let report = match self.backend()? {
+            Backend::Splice(driver, _) => driver.report(id),
+            Backend::Multishot(driver) => driver.report(id)?,
         };
         let pending = self.slots[id].take().unwrap();
         self.free.push(id);

@@ -57,11 +57,11 @@ impl Object {
     }
 }
 
-// mirror struct scheduler in flow.bpf.c. this stays in the mmap, so a
-// return to Rust only copies the slots the caller actually reaps.
+// both schedulers share the same queue and control layout after their
+// slots. only multishot appends a free list of receive windows.
 #[repr(C)]
-struct State {
-    slots: [Batch; MAX_RELAYS],
+pub struct State<T, Extra = ()> {
+    pub slots: [T; MAX_RELAYS],
     start: [u32; MAX_RELAYS],
     done: [u32; MAX_RELAYS],
     queued: u32,
@@ -69,6 +69,14 @@ struct State {
     goal: u32,
     fatal: i32,
     control: super::Control,
+    pub extra: Extra,
+}
+
+impl<T, Extra> State<T, Extra> {
+    pub fn push(&mut self, id: usize) {
+        self.start[self.queued as usize] = id as u32;
+        self.queued += 1;
+    }
 }
 
 pub struct Ring<T> {
@@ -147,7 +155,7 @@ impl<T> Ring<T> {
         &self.fd
     }
 
-    pub fn enter(&mut self) -> io::Result<u64> {
+    fn enter(&mut self) -> io::Result<u64> {
         let mut enters = 0;
         loop {
             enters += 1;
@@ -175,7 +183,30 @@ impl<T> Ring<T> {
     }
 }
 
-pub struct Bpf(Ring<State>);
+impl<T, Extra> Ring<State<T, Extra>> {
+    pub fn turn(
+        &mut self,
+        control: &mut super::Control,
+    ) -> io::Result<(u64, Option<usize>)> {
+        let state = self.state();
+        state.control = *control;
+        state.goal = 1;
+        let enters = self.enter()?;
+        let state = self.state();
+        // failed submissions can leave kernel users of descriptors and buffers.
+        if state.fatal < 0 {
+            return Err(io::Error::from_raw_os_error(-state.fatal));
+        }
+        *control = state.control;
+        // both loops stop at the first completed relay. a control wake or
+        // budget exit alone must never release a live slot.
+        let completed = (state.completed != 0).then(|| state.done[0] as usize);
+        state.completed = 0;
+        Ok((enters, completed))
+    }
+}
+
+pub struct Bpf(Ring<State<Batch>>);
 
 impl Bpf {
     pub fn new() -> io::Result<Self> {
@@ -199,29 +230,14 @@ impl Scheduler for Bpf {
     fn schedule(&mut self, id: usize, batch: Batch) {
         let state = self.0.state();
         state.slots[id] = batch;
-        state.start[state.queued as usize] = id as u32;
-        state.queued += 1;
+        state.push(id);
     }
 
-    fn pop(&mut self) -> (usize, Batch) {
-        let state = self.0.state();
-        state.completed -= 1;
-        let id = state.done[state.completed as usize] as usize;
-        (id, state.slots[id])
+    fn report(&mut self, id: usize) -> io::Result<super::RelayStats> {
+        self.0.state().slots[id].report()
     }
 
-    fn turn(&mut self, control: &mut super::Control) -> io::Result<(u64, bool)> {
-        self.0.state().control = *control;
-        self.0.state().goal = 1;
-        let enters = self.0.enter()?;
-        let fatal = self.0.state().fatal;
-        // a failed submission can leave a sibling pending. retire the driver
-        // before any descriptor can be reused.
-        if fatal < 0 {
-            return Err(io::Error::from_raw_os_error(-fatal));
-        }
-        let state = self.0.state();
-        *control = state.control;
-        Ok((enters, state.completed != 0))
+    fn turn(&mut self, control: &mut super::Control) -> io::Result<(u64, Option<usize>)> {
+        self.0.turn(control)
     }
 }

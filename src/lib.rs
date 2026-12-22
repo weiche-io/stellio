@@ -179,14 +179,14 @@ impl Probe {
     }
 }
 
-// only the issuer allocates slots. a slot can be reused after pop, when
+// only the issuer allocates slots. a slot can be reused after its report, when
 // both its branches and any outstanding cancellation have been reaped.
 trait Scheduler {
     fn fd(&self) -> std::os::fd::BorrowedFd<'_>;
-    fn turn(&mut self, control: &mut Control) -> io::Result<(u64, bool)>;
+    fn turn(&mut self, control: &mut Control) -> io::Result<(u64, Option<usize>)>;
     fn schedule(&mut self, id: usize, batch: Batch);
     fn progress(&mut self, id: usize) -> RelayProgress;
-    fn pop(&mut self) -> (usize, Batch);
+    fn report(&mut self, id: usize) -> io::Result<RelayStats>;
 }
 
 /// cumulative counters from [RelayPermit::relay_observed], measured at the client

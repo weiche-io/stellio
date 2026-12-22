@@ -67,21 +67,15 @@ struct Transfer {
     cancelling: u32,
 }
 
+type State = super::bpf::State<Transfer, Windows>;
+
 #[repr(C)]
-struct State {
-    slots: [Transfer; MAX_RELAYS],
-    start: [u32; MAX_RELAYS],
-    done: [u32; MAX_RELAYS],
-    queued: u32,
-    completed: u32,
-    goal: u32,
-    fatal: i32,
-    control: super::Control,
+struct Windows {
     free: [Window; buffers::groups(MAX_RELAYS)],
     count: u32,
 }
 
-impl State {
+impl Windows {
     fn release(&mut self, buffers: &Buffers, id: usize) {
         self.free[self.count as usize] = Window {
             data: buffers.payload(id),
@@ -135,7 +129,7 @@ impl Multishot {
         };
         buffers.attach(ring.fd())?;
         for id in 0..buffers.groups {
-            ring.state().release(&buffers, id);
+            ring.state().extra.release(&buffers, id);
         }
         Ok(Self { ring, buffers: Some(buffers), capacity })
     }
@@ -158,8 +152,7 @@ impl Multishot {
                 ..Lane::default()
             };
         }
-        state.start[state.queued as usize] = slot as u32;
-        state.queued += 1;
+        state.push(slot);
     }
 
     pub fn progress(&mut self, id: usize) -> super::RelayProgress {
@@ -189,24 +182,15 @@ impl Multishot {
         }
     }
 
-    pub fn turn(&mut self, control: &mut super::Control) -> io::Result<(u64, bool)> {
-        self.ring.state().control = *control;
-        self.ring.state().goal = 1;
-        let enters = self.ring.enter()?;
-        let fatal = self.ring.state().fatal;
-        // protocol or submission failures invalidate the entire ring.
-        if fatal < 0 {
-            return Err(io::Error::from_raw_os_error(-fatal));
-        }
-        let state = self.ring.state();
-        *control = state.control;
-        Ok((enters, state.completed != 0))
+    pub fn turn(
+        &mut self,
+        control: &mut super::Control,
+    ) -> io::Result<(u64, Option<usize>)> {
+        self.ring.turn(control)
     }
 
-    pub fn pop(&mut self) -> io::Result<(usize, io::Result<RelayStats>)> {
+    pub fn report(&mut self, slot: usize) -> io::Result<io::Result<RelayStats>> {
         let state = self.ring.state();
-        state.completed -= 1;
-        let slot = state.done[state.completed as usize] as usize;
         let failed = state.slots[slot].error < 0;
         let buffers = self.buffers.as_mut().unwrap();
         let groups = state.slots[slot].lanes.each_ref().map(|p| p.window.group);
@@ -217,13 +201,13 @@ impl Multishot {
                 if buffers.finish(self.ring.fd(), id, failed)? != COUNT as u16 {
                     return Err(io::Error::other("incomplete multishot drain"));
                 }
-                self.ring.state().release(buffers, id);
+                self.ring.state().extra.release(buffers, id);
             }
         }
         let transfer = &self.ring.state().slots[slot];
         // only this pair was cancelled. all of its selected buffers are free.
         if failed {
-            return Ok((slot, Err(io::Error::from_raw_os_error(-transfer.error))));
+            return Ok(Err(io::Error::from_raw_os_error(-transfer.error)));
         }
         let stats = |id: usize| -> io::Result<BufferStats> {
             let lane = &transfer.lanes[id];
@@ -249,6 +233,6 @@ impl Multishot {
             write_waits: 0,
             multishot: Some([stats(0)?, stats(1)?]),
         };
-        Ok((slot, Ok(report)))
+        Ok(Ok(report))
     }
 }

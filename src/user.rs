@@ -12,7 +12,7 @@ pub struct User {
     ring: IoUring,
     slots: Vec<Batch>,
     ready: Vec<usize>,
-    done: Vec<usize>,
+    done: Option<usize>,
     // the CQ iterator consumes on read. preserve the first non-batch CQE.
     deferred: Option<cqueue::Entry>,
 }
@@ -30,7 +30,7 @@ impl User {
             ring,
             slots: vec![Batch::default(); MAX_RELAYS],
             ready: Vec::new(),
-            done: Vec::new(),
+            done: None,
             deferred: None,
         })
     }
@@ -54,7 +54,7 @@ impl User {
         }
         let pending = batch.branches.iter().position(|p| p.pending != 0);
         if pending.is_none() && batch.cancel != 1 {
-            self.done.push(id);
+            self.done = Some(id);
         } else if batch.failed().is_some()
             && batch.cancel == 0
             && let Some(lane) = pending
@@ -149,7 +149,7 @@ impl Scheduler for User {
         self.ready.push(id);
     }
 
-    fn turn(&mut self, control: &mut Control) -> io::Result<(u64, bool)> {
+    fn turn(&mut self, control: &mut Control) -> io::Result<(u64, Option<usize>)> {
         for (i, &fd) in control.fd.iter().enumerate() {
             // polls are one-shot. a live one still references this descriptor.
             if control.armed & (1 << i) == 0 {
@@ -178,12 +178,11 @@ impl Scheduler for User {
         let enters = self.drive(control)?;
         control.probe.left =
             self.ring.completion().len() as u32 + u32::from(self.deferred.is_some());
-        Ok((enters, !self.done.is_empty()))
+        Ok((enters, self.done.take()))
     }
 
-    fn pop(&mut self) -> (usize, Batch) {
-        let id = self.done.pop().unwrap();
-        (id, self.slots[id])
+    fn report(&mut self, id: usize) -> io::Result<super::RelayStats> {
+        self.slots[id].report()
     }
 }
 
@@ -193,7 +192,7 @@ impl User {
         while let Some(id) = self.ready.pop() {
             self.advance(id)?;
         }
-        while self.done.is_empty() {
+        while self.done.is_none() {
             // return to local tasks even under continuous completions.
             if control.budget != 0 {
                 control.budget -= 1;
