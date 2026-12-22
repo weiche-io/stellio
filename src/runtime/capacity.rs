@@ -45,12 +45,9 @@ struct State {
     sample: Mutex<Sample>,
 }
 
-/// advisory load and ring telemetry snapshot from [Handle::pressure].
-/// only a successful reservation from [Handle::try_reserve] guarantees a slot.
-/// the sampled `ready`, `delay_us` and `stalled` fields are absent before
-/// the first observation and when the sample is more than two seconds old.
+/// advisory relay occupancy. only [Handle::try_reserve] guarantees a slot.
 #[derive(Clone, Copy, Debug)]
-pub struct Pressure {
+pub struct Capacity {
     /// physical relay slots configured on the ring.
     pub capacity: usize,
     /// current admission ceiling. zero once the worker stops accepting reservations.
@@ -59,6 +56,11 @@ pub struct Pressure {
     pub reserved: usize,
     /// active relays awaiting completion. zero once the issuer stops.
     pub running: usize,
+}
+
+/// sampled scheduler load. peaks are absent until publication and after two seconds.
+#[derive(Clone, Copy, Debug)]
+pub struct Pressure {
     /// peak number of tasks queued behind a polled task.
     pub ready: Option<usize>,
     /// peak wake-to-poll delay during the observation interval, in microseconds.
@@ -67,6 +69,13 @@ pub struct Pressure {
     pub stalled: Option<usize>,
     /// age of the last observation in milliseconds, absent until first publication.
     pub sample_age_ms: Option<u64>,
+}
+
+/// cumulative ring counters and load from one publication.
+#[derive(Clone, Copy, Debug)]
+pub struct Telemetry {
+    /// load measured alongside these counters.
+    pub pressure: Pressure,
     /// successful payload completions since worker creation.
     pub data_cqes: u64,
     /// subset already visible at the previous return to Rust.
@@ -75,13 +84,9 @@ pub struct Pressure {
     pub twice_cqes: u64,
     /// cumulative lower bound on queue waiting across turn boundaries, in nanoseconds.
     pub queue_wait_floor_ns: u64,
-    /// active TCP relay backend on this worker.
-    pub driver: Driver,
-    /// whether the preferred driver failed during setup and fell back to splice.
-    pub fallback: bool,
 }
 
-impl Pressure {
+impl Capacity {
     /// remaining slots available for reservation.
     pub fn available(&self) -> usize {
         self.limit.saturating_sub(self.reserved)
@@ -196,7 +201,8 @@ impl Handle {
         Ok(RelayPermit { owner: self, guard: None })
     }
 
-    pub(super) fn driver(&self) -> Driver {
+    /// driver actually running on this worker, including any fallback.
+    pub fn driver(&self) -> Driver {
         self.0.driver
     }
 
@@ -205,27 +211,38 @@ impl Handle {
         self.0.setup_error.as_ref()
     }
 
-    /// read an advisory load and telemetry snapshot for this runtime.
-    pub fn pressure(&self) -> Pressure {
+    /// read the admission ledger without taking the telemetry lock.
+    pub fn capacity(&self) -> Capacity {
         let s = &self.0;
-        let sample = *s.sample.lock().unwrap();
-        let fresh = sample.fresh();
         let accepting = self.accepting();
-        Pressure {
+        Capacity {
             capacity: s.capacity,
             limit: if accepting { s.capacity } else { 0 },
             reserved: s.capacity - s.slots.available_permits(),
             running: if accepting { s.running.load(Relaxed) } else { 0 },
-            ready: fresh.then_some(sample.ready),
-            delay_us: fresh.then_some(sample.delay_us),
-            stalled: fresh.then_some(sample.stalled),
-            sample_age_ms: sample.at.map(|at| at.elapsed().as_millis() as u64),
+        }
+    }
+
+    /// read the latest scheduler load.
+    pub fn pressure(&self) -> Pressure {
+        self.telemetry().pressure
+    }
+
+    /// read a consistent snapshot of sampled load and completion counters.
+    pub fn telemetry(&self) -> Telemetry {
+        let sample = *self.0.sample.lock().unwrap();
+        let fresh = sample.fresh();
+        Telemetry {
+            pressure: Pressure {
+                ready: fresh.then_some(sample.ready),
+                delay_us: fresh.then_some(sample.delay_us),
+                stalled: fresh.then_some(sample.stalled),
+                sample_age_ms: sample.at.map(|at| at.elapsed().as_millis() as u64),
+            },
             data_cqes: sample.data,
             carried_cqes: sample.carried,
             twice_cqes: sample.twice,
             queue_wait_floor_ns: sample.floor_ns,
-            driver: s.driver,
-            fallback: s.setup_error.is_some(),
         }
     }
 

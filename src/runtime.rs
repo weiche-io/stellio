@@ -2,7 +2,7 @@
 //! ordinary futures are polled only in Rust, including on the BPF paths.
 mod capacity;
 pub mod datagram;
-pub use capacity::{Handle, Pressure, RelayPermit, RuntimeState};
+pub use capacity::{Capacity, Handle, Pressure, RelayPermit, RuntimeState, Telemetry};
 mod notify;
 mod pressure;
 
@@ -231,7 +231,7 @@ impl Runtime {
     ///     assert!(Handle::current().try_reserve().is_none());
     /// })?;
     /// drop(permit);
-    /// assert_eq!(handle.pressure().available(), 1);
+    /// assert_eq!(handle.capacity().available(), 1);
     /// # Ok(()) }
     /// ```
     pub fn handle(&self) -> Handle {

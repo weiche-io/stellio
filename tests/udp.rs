@@ -17,7 +17,7 @@ fn receive_and_recycle() -> io::Result<()> {
     for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
         Runtime::builder().capacity(1).prefer(driver).build()?.block_on(
             timeout(Duration::from_secs(5), async {
-                eprintln!("udp driver {:?}", Handle::current().pressure().driver);
+                eprintln!("udp driver {:?}", Handle::current().driver());
                 for ip in [V4, V6] {
                     let server = UdpSocket::bind("[::]:0".parse().unwrap())?;
                     let addr = server.local_addr()?;
@@ -220,7 +220,7 @@ fn simultaneous_listeners_and_worker_drop() -> io::Result<()> {
     use futures::future::try_join_all;
     for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
         let mut worker = Runtime::builder().capacity(1).prefer(driver).build()?;
-        eprintln!("udp teardown on {:?}", worker.handle().pressure().driver);
+        eprintln!("udp teardown on {:?}", worker.handle().driver());
         let (mut servers, retained) =
             worker.block_on(timeout(Duration::from_secs(5), async {
                 let clients =

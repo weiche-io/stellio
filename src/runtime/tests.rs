@@ -36,13 +36,13 @@ fn failed_control_poll_retires_the_worker_before_returning() -> io::Result<()> {
                 task = Some(spawn(relay(down, up)));
                 yield_now().await;
                 // one active slot and one free slot expose premature admission.
-                assert_eq!(handle.pressure().running, 1);
+                assert_eq!(handle.capacity().running, 1);
                 pending::<()>().await;
             })
             .unwrap_err();
         // the original kernel error must survive forced retirement.
         assert!(matches!(error.raw_os_error(), Some(libc::EBADF | libc::EIO)));
-        let state = handle.pressure();
+        let state = handle.capacity();
         assert_eq!((state.limit, state.running, state.reserved), (0, 0, 1));
         assert!(futures::executor::block_on(task.unwrap()).is_err());
         // a stopped issuer must reject even an immediately ready root.
@@ -56,7 +56,7 @@ fn failed_control_poll_retires_the_worker_before_returning() -> io::Result<()> {
             drop(external);
             // neither dropping the runtime nor the last permit can disguise failure.
             assert_eq!(handle.state(), RuntimeState::Failed);
-            assert_eq!(handle.pressure().reserved, 0);
+            assert_eq!(handle.capacity().reserved, 0);
             assert!(handle.try_reserve().is_none());
         })
         .join()
@@ -132,7 +132,7 @@ fn stale_cancellation_cannot_shut_down_a_reused_slot() -> io::Result<()> {
             // let the ring finish without consuming the old future's result.
             assert!(futures::poll!(&mut old).is_pending());
             let key = *current().relays.borrow().keys().next().unwrap();
-            while handle.pressure().running != 0 {
+            while handle.capacity().running != 0 {
                 time::sleep(Duration::from_millis(1)).await;
             }
             current().pool.borrow().cancel(0, key);
@@ -143,7 +143,7 @@ fn stale_cancellation_cannot_shut_down_a_reused_slot() -> io::Result<()> {
             // capacity one forces reuse. both delayed cancellation and dropping
             // the old result must leave the new occupant's sockets usable.
             assert!(futures::poll!(&mut next).is_pending());
-            assert_eq!(handle.pressure().running, 1);
+            assert_eq!(handle.capacity().running, 1);
             current().pool.borrow().cancel(0, key);
             drop(old);
             client.write_all(b"up")?;
@@ -218,7 +218,7 @@ fn socket_cancellation_and_datagrams_share_the_batch() -> io::Result<()> {
             // only the original terminal poll can return the setup credit.
             assert_eq!(packet.payload(), b"next");
             drop(credit);
-            assert_eq!(handle.pressure().reserved, 0);
+            assert_eq!(handle.capacity().reserved, 0);
             Ok::<_, io::Error>(())
         }))???;
         // shutdown must accept cancel acknowledgements alongside UDP events.
@@ -318,7 +318,7 @@ fn idle_first_wave_cannot_park_before_later_starts() -> io::Result<()> {
             drop(idle.pop());
             let local = current();
             assert!(local.pool.borrow().has_backlog(n));
-            assert_eq!(local.handle.pressure().reserved, n + 1);
+            assert_eq!(local.handle.capacity().reserved, n + 1);
 
             let (client, down) = pair()?;
             let (server, up) = pair()?;

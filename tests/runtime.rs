@@ -209,10 +209,10 @@ fn a_permit_stays_charged_until_the_cancelled_slot_drains() -> io::Result<()> {
         drop(pending);
         // the caller is gone but the worker has yet to reap the cancellation.
         assert!(handle.try_reserve().is_none());
-        assert_eq!(handle.pressure().running, 1);
+        assert_eq!(handle.capacity().running, 1);
         assert_eq!(released.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         timeout(Duration::from_secs(2), async {
-            while handle.pressure().reserved != 0 {
+            while handle.capacity().reserved != 0 {
                 sleep(Duration::from_millis(1)).await;
             }
         })
@@ -284,10 +284,10 @@ fn setup_credit_survives_a_cancelled_socket_poll() -> io::Result<()> {
         drop(prefix);
         drop(upstream);
         // cancellation does not free the credit until the original poll retires.
-        assert_eq!(handle.pressure().running, 0);
+        assert_eq!(handle.capacity().running, 0);
         assert!(handle.try_reserve().is_none());
         timeout(Duration::from_secs(1), async {
-            while handle.pressure().reserved != 0 {
+            while handle.capacity().reserved != 0 {
                 sleep(Duration::from_millis(1)).await;
             }
         })

@@ -182,8 +182,8 @@ mod tests {
             // even consecutive delays with queued work are purely observational.
             m.poll(Instant::now() - PERIOD, 128);
             m.publish(&handle, Instant::now());
-            let s = handle.pressure();
-            assert_eq!((s.ready, s.limit), (Some(128), 4));
+            let s = handle.telemetry();
+            assert_eq!((s.pressure.ready, handle.capacity().limit), (Some(128), 4));
             assert_eq!((s.data_cqes, s.queue_wait_floor_ns), (0, 0));
         }
         let permits: Vec<_> = (0..4).map(|_| handle.try_reserve().unwrap()).collect();
@@ -195,6 +195,7 @@ mod tests {
         m.publish(&handle, Instant::now());
         let s = handle.pressure();
         assert_eq!((s.ready, s.delay_us, s.stalled), (None, None, None));
+        let s = handle.capacity();
         assert_eq!((s.limit, s.reserved), (0, 0));
         assert!(handle.try_reserve().is_none());
     }

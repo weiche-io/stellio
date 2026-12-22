@@ -59,7 +59,7 @@ fn cancelling_the_awakened_head_passes_its_slot_to_the_next_relay() -> io::Resul
         // neither a new reservation nor the second relay may take the head's slot.
         assert!(handle.try_reserve().is_none());
         yield_now().await;
-        let load = handle.pressure();
+        let load = handle.capacity();
         assert_eq!((load.reserved, load.running), (1, 0));
 
         drop(head);
@@ -67,7 +67,7 @@ fn cancelling_the_awakened_head_passes_its_slot_to_the_next_relay() -> io::Resul
         assert!(handle.try_reserve().is_none());
         let stats = timeout(Duration::from_secs(2), next).await?.unwrap()?;
         assert_eq!((stats.upload, stats.download), (4096, 8192));
-        assert_eq!(handle.pressure().available(), 1);
+        assert_eq!(handle.capacity().available(), 1);
         Ok(())
     })?
 }
@@ -86,18 +86,18 @@ fn shutdown_returns_assigned_slots_but_keeps_external_reservations() -> io::Resu
         yield_now().await;
         // stop the issuer after assignment but before the next poll.
         drop(held);
-        let load = handle.pressure();
+        let load = handle.capacity();
         assert_eq!((load.reserved, load.running), (3, 1));
     })?;
     drop(worker);
     // only the externally owned slot survives cancellation of the worker's tasks.
-    let load = handle.pressure();
+    let load = handle.capacity();
     assert_eq!((load.limit, load.reserved, load.available()), (0, 1, 0));
     assert_eq!(load.running, 0);
     assert!(handle.try_reserve().is_none());
     std::thread::spawn(move || drop(remote)).join().unwrap();
     // reclaiming the final slot cannot reopen the worker.
-    assert_eq!(handle.pressure().reserved, 0);
+    assert_eq!(handle.capacity().reserved, 0);
     assert!(handle.try_reserve().is_none());
     Ok(())
 }
@@ -132,7 +132,7 @@ fn borrowed_io_reports_shutdown_when_polled_again() -> io::Result<()> {
     ] {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     }
-    assert_eq!(worker.handle().pressure().reserved, 0);
+    assert_eq!(worker.handle().capacity().reserved, 0);
     Ok(())
 }
 
@@ -154,7 +154,7 @@ fn stopping_observations_leaves_the_admitted_relay_running() -> io::Result<()> {
             Duration::from_millis(1),
             |admission| {
                 // the callback sees the slot on the issuing ring.
-                assert_eq!(admission.driver, handle.pressure().driver);
+                assert_eq!(admission.driver, handle.driver());
                 assert_eq!(admission.concurrency, 1);
                 admitted.set(true);
             },
@@ -171,7 +171,7 @@ fn stopping_observations_leaves_the_admitted_relay_running() -> io::Result<()> {
         worker.block_on(timeout(Duration::from_secs(2), relay))???;
         // stopping observation must still allow both halves to reach EOF.
         assert_eq!(observations, 1);
-        assert_eq!(handle.pressure().available(), 1);
+        assert_eq!(handle.capacity().available(), 1);
     }
     Ok(())
 }
@@ -189,8 +189,8 @@ fn a_foreign_permit_cannot_spend_another_workers_slot() -> io::Result<()> {
     let err = other.block_on(relay)?.unwrap_err();
     // rejecting the handoff must restore the source slot and leave the target idle.
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    assert_eq!(owner.handle().pressure().available(), 1);
-    assert_eq!(other.handle().pressure().running, 0);
+    assert_eq!(owner.handle().capacity().available(), 1);
+    assert_eq!(other.handle().capacity().running, 0);
     Ok(())
 }
 
@@ -224,7 +224,7 @@ fn startup_reports_the_selected_driver_and_any_fallback() -> io::Result<()> {
     let default = Runtime::with_capacity(1)?.handle();
     // standalone startup uses multishot when the kernel accepts it.
     assert_eq!(
-        default.pressure().driver,
+        default.driver(),
         if default.setup_error().is_some() { Splice } else { Multishot }
     );
     for driver in [Multishot, BpfSplice, Splice] {
@@ -234,13 +234,13 @@ fn startup_reports_the_selected_driver_and_any_fallback() -> io::Result<()> {
         // a strict request must never silently open a different ring.
         match builder.driver(driver).build() {
             Ok(strict) => {
-                assert_eq!(strict.handle().pressure().driver, driver);
+                assert_eq!(strict.handle().driver(), driver);
                 assert!(strict.handle().setup_error().is_none());
             }
             Err(_) => assert_ne!(driver, Splice),
         }
         let actual = if handle.setup_error().is_some() { Splice } else { driver };
-        assert_eq!(handle.pressure().driver, actual);
+        assert_eq!(handle.driver(), actual);
     }
     // reject invalid sizes before attempting either ring.
     for capacity in [0, stellio::MAX_RELAYS + 1] {
@@ -256,7 +256,7 @@ pub fn exercise() -> io::Result<()> {
         let handle = worker.handle();
         eprintln!(
             "preferred {driver:?} actual {:?} setup {:?}",
-            handle.pressure().driver,
+            handle.driver(),
             handle.setup_error()
         );
         transfer(&mut worker)?;
@@ -380,7 +380,7 @@ pub fn windows() -> io::Result<()> {
             }
             if credits == 1 {
                 first.abort();
-                while stellio::Handle::current().pressure().running != 0 {
+                while stellio::Handle::current().capacity().running != 0 {
                     sleep(Duration::from_millis(1)).await;
                 }
             }
