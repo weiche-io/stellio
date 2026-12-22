@@ -19,8 +19,8 @@ pub mod time;
 pub use self::relay::{Admission, Relay, relay};
 pub use self::task::{JoinError, Task, spawn, yield_now};
 
+use self::slots::Slots;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::io;
 use std::pin::{Pin, pin};
 use std::rc::{Rc, Weak};
@@ -56,7 +56,7 @@ struct Local {
     next: Cell<u64>,
     tasks: Tasks,
     timers: RefCell<time::Timers>,
-    relays: RefCell<HashMap<u64, Completion>>,
+    relays: RefCell<Slots<Completion>>,
 }
 
 impl Drop for Worker {

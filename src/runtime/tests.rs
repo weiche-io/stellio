@@ -131,7 +131,7 @@ fn stale_cancellation_cannot_shut_down_a_reused_slot() -> io::Result<()> {
             let mut old = Box::pin(relay(down, up));
             // let the ring finish without consuming the old future's result.
             assert!(futures::poll!(&mut old).is_pending());
-            let key = *current().relays.borrow().keys().next().unwrap();
+            let key = current().relays.borrow().iter().next().unwrap().0;
             while handle.capacity().running != 0 {
                 time::sleep(Duration::from_millis(1)).await;
             }

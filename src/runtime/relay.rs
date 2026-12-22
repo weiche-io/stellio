@@ -48,7 +48,7 @@ impl Relay {
         let local = self.owner.upgrade()?;
         let relays = local.relays.borrow();
         // the physical slot may already belong to a different transfer.
-        if let Some(result) = &relays.get(&self.id)?.result {
+        if let Some(result) = &relays.get(self.id)?.result {
             return result.as_ref().ok().map(|stats| stats.progress);
         }
         local.pool.borrow_mut().progress(self.slot).ok()
@@ -66,13 +66,13 @@ impl Local {
     pub fn complete(&self, id: u64, report: Result<RelayStats>) {
         // the ring has drained both directions and returned the physical slot.
         let mut relays = self.relays.borrow_mut();
-        let entry = relays.get_mut(&id).expect("completion without a slot");
+        let entry = relays.get_mut(id).expect("completion without a slot");
         let permit = entry.permit.take();
         let wake = entry.waker.take();
         self.handle.finish();
         // an admitted relay may finish before anyone registers a waker.
         if entry.abandoned {
-            relays.remove(&id);
+            relays.remove(id);
         } else {
             entry.result = Some(report);
         }
@@ -91,9 +91,9 @@ impl Future for Relay {
         let local = self.worker()?;
         super::socket::check_owner(&self.owner)?;
         let mut relays = local.relays.borrow_mut();
-        let entry = relays.get_mut(&self.id).unwrap();
+        let entry = relays.get_mut(self.id).unwrap();
         if let Some(report) = entry.result.take() {
-            relays.remove(&self.id);
+            relays.remove(self.id);
             return Poll::Ready(report);
         }
         // repeated progress checks usually have the same waiter.
@@ -111,9 +111,9 @@ impl Drop for Relay {
         let Some(owner) = self.owner.upgrade() else { return };
         let mut relays = owner.relays.borrow_mut();
         // a consumed result has already left the table.
-        let Some(entry) = relays.get_mut(&self.id) else { return };
+        let Some(entry) = relays.get_mut(self.id) else { return };
         if entry.result.is_some() {
-            relays.remove(&self.id);
+            relays.remove(self.id);
         } else {
             // cancel I/O, retaining ownership until the final CQE.
             entry.abandoned = true;
@@ -151,16 +151,8 @@ impl RelayPermit {
 
     fn admit(self, streams: [TcpStream; 2]) -> Result<Relay> {
         let local = self.issuer()?;
-        let id = local.id();
-        let mut ring = local.pool.borrow_mut();
-        let slot = ring.admit(id, streams)?;
-        let admission = Admission {
-            driver: local.handle.driver(),
-            concurrency: ring.running(),
-        };
-        local.handle.start();
-        local.relays.borrow_mut().insert(
-            id,
+        let id = local.relays.borrow_mut().insert(
+            0,
             Completion {
                 result: None,
                 waker: None,
@@ -168,6 +160,22 @@ impl RelayPermit {
                 abandoned: false,
             },
         );
+        let mut ring = local.pool.borrow_mut();
+        let slot = match ring.admit(id, streams) {
+            Ok(slot) => slot,
+            Err(error) => {
+                // a failed admission has no future or terminal CQE to retire it.
+                drop(ring);
+                let retired = local.relays.borrow_mut().remove(id);
+                drop(retired);
+                return Err(error);
+            }
+        };
+        let admission = Admission {
+            driver: local.handle.driver(),
+            concurrency: ring.running(),
+        };
+        local.handle.start();
         Ok(Relay { owner: Rc::downgrade(&local), id, slot, admission })
     }
 
