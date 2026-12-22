@@ -23,6 +23,25 @@ impl Mapping {
                 0,
             )
         };
+        Self::checked(mapping, len)
+    }
+
+    pub fn cq(fd: &impl AsRawFd, len: usize) -> io::Result<Self> {
+        // reserve the read-only view while setup can still report mapping errors.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                sys::IORING_OFF_CQ_RING.into(),
+            )
+        };
+        Self::checked(mapping, len)
+    }
+
+    fn checked(mapping: *mut libc::c_void, len: usize) -> io::Result<Self> {
         // MAP_FAILED is non-null and must never be used as a pointer.
         if mapping == libc::MAP_FAILED {
             return Err(io::Error::last_os_error());

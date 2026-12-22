@@ -1,4 +1,4 @@
-//! one issuer, one attached loop. only BPF touches the SQ and CQ.
+//! one issuer, one attached loop. only BPF advances the SQ and CQ.
 
 use std::ffi::{CStr, c_void};
 use std::io;
@@ -80,12 +80,16 @@ pub struct Ring<T> {
     _object: Object,
     link: NonNull<bpf::bpf_link>,
     state: NonNull<T>,
+    view: super::uring::Mapping,
+    cq: uring::io_cqring_offsets,
+    entries: u32,
 }
 
 impl<T> Drop for Ring<T> {
     fn drop(&mut self) {
         // detach while the ring and the object are both alive.
         unsafe { bpf::bpf_link__destroy(self.link.as_ptr()) };
+        self.discard_accepts();
     }
 }
 
@@ -119,6 +123,9 @@ impl<T> Ring<T> {
         let offsets = object.data::<[u32; 6]>(object.map(c".rodata")?)?;
         // before load, these two initial values are exclusively ours.
         let cq = p.cq_off;
+        let len =
+            cq.cqes as usize + p.cq_entries as usize * size_of::<uring::io_uring_cqe>();
+        let view = super::uring::Mapping::cq(&fd, len)?;
         unsafe {
             (*registration.as_ptr()).ring_fd = raw as u32;
             offsets.as_ptr().write([
@@ -138,7 +145,39 @@ impl<T> Ring<T> {
         let state = object.data::<T>(object.map(c".bss")?)?;
         // attach only after the maps have their final addresses.
         let link = checked(unsafe { bpf::bpf_map__attach_struct_ops(ops.as_ptr()) })?;
-        Ok(Self { fd, _object: object, link, state })
+        Ok(Self {
+            fd,
+            _object: object,
+            link,
+            state,
+            view,
+            cq,
+            entries: p.cq_entries,
+        })
+    }
+
+    // a fatal turn cannot re-enter the BPF loop to consume queued accepts.
+    // the sole issuer has cancelled its requests and detached the callback.
+    fn discard_accepts(&self) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let cq = self.cq;
+        let map = self.view.base.as_ptr();
+        // acquire the published tail before reading any corresponding CQE.
+        // the ring has standard 16-byte CQEs and a power-of-two capacity.
+        unsafe {
+            let index = |offset: u32| {
+                (*map.byte_add(offset as usize).cast::<AtomicU32>())
+                    .load(Ordering::Acquire)
+            };
+            let head = index(cq.head);
+            let count = index(cq.tail).wrapping_sub(head);
+            let base = map.byte_add(cq.cqes as usize).cast::<uring::io_uring_cqe>();
+            for i in 0..count {
+                let slot = head.wrapping_add(i) & (self.entries - 1);
+                let cqe = &*base.add(slot as usize);
+                super::command::discard(cqe.user_data, cqe.res);
+            }
+        }
     }
 
     pub fn state(&mut self) -> &mut T {
@@ -193,13 +232,15 @@ impl<T, Extra> Ring<State<T, Extra>> {
         }
         state.control = *control;
         state.goal = 1;
-        let enters = self.enter()?;
+        let result = self.enter();
         let state = self.state();
+        // preserve every consumed accept even when the turn failed.
+        *control = state.control;
+        let enters = result?;
         // failed submissions can leave kernel users of descriptors and buffers.
         if state.fatal < 0 {
             return Err(io::Error::from_raw_os_error(-state.fatal));
         }
-        *control = state.control;
         // both loops stop at the first completed relay. a control wake or
         // budget exit alone must never release a live slot.
         let completed = (state.completed != 0).then(|| state.done[0] as usize);

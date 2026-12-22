@@ -18,6 +18,18 @@ pub struct Entry {
     result: Option<i32>,
 }
 
+impl Entry {
+    fn complete(&mut self, result: i32) {
+        if let Request::Accept(fd) = &mut self.request
+            && result >= 0
+        {
+            // the kernel installed a new descriptor even if cancellation lost.
+            *fd = Some(unsafe { OwnedFd::from_raw_fd(result) });
+        }
+        self.result = Some(result);
+    }
+}
+
 #[derive(Default)]
 pub struct Waits {
     pending: VecDeque<u64>,
@@ -64,7 +76,17 @@ impl Waits {
         }
     }
 
-    pub fn quiesce(&mut self, fd: BorrowedFd<'_>) {
+    pub fn quiesce(&mut self, fd: BorrowedFd<'_>, events: &[Event]) {
+        // a fatal error or a panicking waker may have interrupted delivery of
+        // the last batch. only entries still waiting for their CQE own an fd.
+        for event in events {
+            if let Some(entry) = self.live.get_mut(&event.tag)
+                && entry.result.is_none()
+                && matches!(entry.request, Request::Accept(_))
+            {
+                entry.complete(event.result);
+            }
+        }
         for (&tag, entry) in &mut self.live {
             if entry.submitted
                 && entry.result.is_none()
@@ -91,13 +113,7 @@ impl Waits {
             .live
             .get_mut(&tag)
             .ok_or_else(|| io::Error::other("unknown socket completion"))?;
-        if let Request::Accept(fd) = &mut entry.request
-            && event.result >= 0
-        {
-            // the kernel installed a new descriptor even if cancellation lost.
-            *fd = Some(unsafe { OwnedFd::from_raw_fd(event.result) });
-        }
-        entry.result = Some(event.result);
+        entry.complete(event.result);
         self.armed -= 1;
         if self.draining {
             return Ok((None, None));

@@ -57,21 +57,23 @@ struct Local {
     relays: RefCell<HashMap<u64, Completion>>,
 }
 
-impl Drop for Local {
+impl Drop for Worker {
     fn drop(&mut self) {
         self.retire();
     }
 }
 
-impl Local {
+impl Worker {
     fn retire(&self) {
-        let mut pool = self.pool.borrow_mut();
+        let mut pool = self.local.pool.borrow_mut();
         if let Ok((fd, _)) = pool.udp() {
-            self.waits.borrow_mut().quiesce(fd);
+            self.local.waits.borrow_mut().quiesce(fd, self.clock.control.events());
         }
         pool.retire();
     }
+}
 
+impl Local {
     fn id(&self) -> u64 {
         // old wakers must never refer to a new task, timer or relay.
         let id = self.next.get();
@@ -296,7 +298,7 @@ impl Runtime {
             // close remote admission before retiring any descriptors or guards.
             self.handle.set_state(RuntimeState::Failed);
             retired = self.worker.take().unwrap();
-            retired.local.retire();
+            retired.retire();
         }
         result
     }

@@ -48,3 +48,14 @@ impl Interest {
         (entry, tag)
     }
 }
+
+/// release a successful accept left in a retired ring's unread CQ prefix.
+///
+/// # safety
+/// the caller owns this unread CQE and must never deliver it to a task.
+pub unsafe fn discard(tag: u64, result: i32) {
+    if (tag >> 56) as u8 == op::Accept::CODE && result >= 0 {
+        // only an accept completion transfers ownership of a new descriptor.
+        unsafe { libc::close(result) };
+    }
+}

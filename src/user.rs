@@ -19,6 +19,16 @@ pub struct User {
     deferred: Option<cqueue::Entry>,
 }
 
+impl Drop for User {
+    fn drop(&mut self) {
+        // a failed turn can stop before reaching an already installed fd.
+        // deferred events are always control or relay completions.
+        for cqe in self.ring.completion() {
+            unsafe { command::discard(cqe.user_data(), cqe.result()) };
+        }
+    }
+}
+
 impl User {
     fn queue(ring: &mut IoUring, entry: Entry, tag: u64) -> io::Result<()> {
         // the issuer retains socket descriptors and recvmsg storage

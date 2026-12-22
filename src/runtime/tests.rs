@@ -336,3 +336,51 @@ fn idle_first_wave_cannot_park_before_later_starts() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn retirement_closes_accepted_descriptors_behind_a_short_batch() -> io::Result<()> {
+    use super::super::{Interest, POLL_CANCEL};
+    use std::{
+        io::Read,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    };
+
+    for driver in [Driver::Multishot, Driver::BpfSplice, Driver::Splice] {
+        let mut runtime = Runtime::builder().capacity(1).prefer(driver).build()?;
+        let worker = runtime.worker.as_mut().unwrap();
+        let listener = TcpListener::bind("[::1]:0")?;
+        let mut peers = Vec::new();
+        let control = &mut worker.clock.control;
+        for (i, cmd) in control.polls[..4].iter_mut().enumerate() {
+            peers.push(TcpStream::connect(listener.local_addr()?)?);
+            *cmd = Interest {
+                tag: (u64::from(io_uring::opcode::Accept::CODE) << 56)
+                    | (POLL_CANCEL + 1 + i as u64),
+                fd: listener.as_raw_fd(),
+                ..Interest::default()
+            };
+        }
+        // emulate a failed issuer immediately after collecting the first fd.
+        control.count = 4;
+        control.budget = 16;
+        control.limit = 1;
+        worker.local.pool.borrow_mut().turn(control, 0)?;
+        assert_eq!(control.received, 1);
+        let fd = control.events[0].result;
+        assert!(fd >= 0);
+        // the test takes only the delivered fd. the other CQEs belong to the ring.
+        drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        worker.retire();
+        drop(listener);
+        for mut peer in peers {
+            peer.set_read_timeout(Some(Duration::from_millis(200)))?;
+            // an unclaimed installed descriptor would leave this peer open.
+            match peer.read(&mut [0]) {
+                Ok(0) => {}
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                other => panic!("accepted socket survived retirement: {other:?}"),
+            }
+        }
+    }
+    Ok(())
+}
