@@ -9,6 +9,7 @@ mod pressure;
 pub mod operation;
 mod relay;
 pub mod request;
+mod slots;
 pub mod socket;
 mod task;
 #[cfg(test)]

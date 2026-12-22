@@ -3,7 +3,8 @@
 mod buffers;
 pub use self::buffers::Selected;
 
-use std::collections::{HashMap, VecDeque};
+use super::slots::Slots;
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::rc::{Rc, Weak};
@@ -35,7 +36,7 @@ struct Entry {
 #[derive(Default)]
 pub struct Streams {
     pending: VecDeque<u64>,
-    live: HashMap<u64, Entry>,
+    live: Slots<Entry>,
     free: Vec<u16>,
     groups: u16,
     armed: usize,
@@ -47,7 +48,7 @@ impl Streams {
         while control.count < (control.polls.len() / 2) as u32 {
             let Some(tag) = self.pending.pop_front() else { break };
             // a final CQE or an early drop can retire a queued command.
-            let Some(entry) = self.live.get_mut(&tag) else { continue };
+            let Some(entry) = self.live.get_mut(tag) else { continue };
             let fd = match entry.state {
                 State::Closing => -1,
                 State::Queued => {
@@ -73,7 +74,7 @@ impl Streams {
         // only the original recvmsg's terminal CQE retires an armed request.
         let entry = self
             .live
-            .get_mut(&cqe.tag)
+            .get_mut(cqe.tag)
             .ok_or_else(|| io::Error::other("unknown recvmsg completion"))?;
         let closing = entry.state == State::Closing;
         if !cqueue::more(cqe.flags) {
@@ -109,7 +110,7 @@ impl Streams {
     }
 
     fn remove(&mut self, fd: BorrowedFd<'_>, tag: u64) -> Entry {
-        let entry = self.live.remove(&tag).unwrap();
+        let entry = self.live.remove(tag).unwrap();
         // a failed detach must not recycle a still registered group id.
         if entry.buffers.detach(fd).is_ok() {
             self.free.push(entry.buffers.group);
@@ -120,8 +121,8 @@ impl Streams {
     fn stop(&mut self) {
         // discard unsubmitted receives, preserving cancellations already queued.
         self.pending
-            .retain(|tag| self.live.get(tag).is_some_and(|e| e.state == State::Closing));
-        for (&tag, entry) in &mut self.live {
+            .retain(|tag| self.live.get(*tag).is_some_and(|e| e.state == State::Closing));
+        for (tag, entry) in self.live.iter_mut() {
             if entry.state == State::Armed {
                 entry.state = State::Closing;
                 self.pending.push_back(tag);
@@ -130,7 +131,7 @@ impl Streams {
     }
 
     pub fn quiesce(&self, fd: BorrowedFd<'_>) {
-        for (&tag, entry) in &self.live {
+        for (tag, entry) in self.live.iter() {
             if matches!(entry.state, State::Armed | State::Closing)
                 && uring::cancel(&fd, tag).is_err()
             {
@@ -204,7 +205,6 @@ pub struct Receiver {
 impl Receiver {
     pub fn new(socket: Rc<dyn AsRawFd>, count: u16, payload: usize) -> io::Result<Self> {
         let local = current();
-        let tag = local.id() | UDP_TAG;
         let mut pool = local.pool.borrow_mut();
         let (fd, streams) = pool.udp()?;
         // use the upper half of group ids, disjoint from the TCP leases.
@@ -219,8 +219,8 @@ impl Receiver {
         let buffers = Buffers::new(fd, group, count, payload).inspect_err(|_| {
             streams.free.push(group);
         })?;
-        streams.live.insert(
-            tag,
+        let tag = streams.live.insert(
+            UDP_TAG,
             Entry {
                 socket,
                 buffers,
@@ -242,7 +242,7 @@ impl Receiver {
         }
         let mut pool = local.pool.borrow_mut();
         let (_, streams) = pool.udp()?;
-        let entry = streams.live.get_mut(&self.tag).unwrap();
+        let entry = streams.live.get_mut(self.tag).unwrap();
         if let Some(packet) = entry.ready.pop_front() {
             return Poll::Ready(packet);
         }
@@ -260,7 +260,7 @@ impl Drop for Receiver {
         let Some(local) = self.local.upgrade() else { return };
         let mut pool = local.pool.borrow_mut();
         let Ok((fd, streams)) = pool.udp() else { return };
-        let entry = streams.live.get_mut(&self.tag).unwrap();
+        let entry = streams.live.get_mut(self.tag).unwrap();
         if entry.state == State::Armed {
             entry.state = State::Closing;
             streams.pending.push_back(self.tag);

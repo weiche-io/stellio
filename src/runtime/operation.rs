@@ -1,5 +1,6 @@
 //! one-shot socket commands share the worker ring and cancellation protocol.
-use std::collections::{HashMap, VecDeque};
+use super::slots::Slots;
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
@@ -34,7 +35,7 @@ impl Entry {
 #[derive(Default)]
 pub struct Waits {
     pending: VecDeque<u64>,
-    live: HashMap<u64, Entry>,
+    live: Slots<Entry>,
     armed: usize,
     draining: bool,
 }
@@ -49,7 +50,7 @@ impl Waits {
         while n < control.polls.len() {
             let Some(tag) = self.pending.pop_front() else { break };
             // a cancelled command or a racing CQE can retire this tag.
-            let Some(entry) = self.live.get_mut(&tag) else { continue };
+            let Some(entry) = self.live.get_mut(tag) else { continue };
             if entry.result.is_some() {
                 continue;
             }
@@ -70,7 +71,7 @@ impl Waits {
     pub fn stop(&mut self) {
         self.draining = true;
         self.pending.clear();
-        for (&tag, entry) in &self.live {
+        for (tag, entry) in self.live.iter() {
             if entry.submitted && entry.result.is_none() {
                 self.pending.push_back(tag);
             }
@@ -81,14 +82,14 @@ impl Waits {
         // a fatal error or a panicking waker may have interrupted delivery of
         // the last batch. only entries still waiting for their CQE own an fd.
         for event in events {
-            if let Some(entry) = self.live.get_mut(&event.tag)
+            if let Some(entry) = self.live.get_mut(event.tag)
                 && entry.result.is_none()
                 && matches!(entry.request, Request::Accept(_))
             {
                 entry.complete(event.result);
             }
         }
-        for (&tag, entry) in &mut self.live {
+        for (tag, entry) in self.live.iter_mut() {
             if entry.submitted
                 && entry.result.is_none()
                 && entry.request.opcode() != 0
@@ -112,7 +113,7 @@ impl Waits {
         }
         let entry = self
             .live
-            .get_mut(&tag)
+            .get_mut(tag)
             .ok_or_else(|| io::Error::other("unknown socket completion"))?;
         entry.complete(event.result);
         self.armed -= 1;
@@ -121,7 +122,7 @@ impl Waits {
         }
         let wake = entry.waker.take();
         // release arbitrary socket and buffer guards outside the table borrow.
-        let retired = if wake.is_none() { self.live.remove(&tag) } else { None };
+        let retired = if wake.is_none() { self.live.remove(tag) } else { None };
         Ok((wake, retired))
     }
 }
@@ -135,14 +136,14 @@ impl Drop for Registration {
     fn drop(&mut self) {
         let Some(local) = self.owner.upgrade() else { return };
         let mut waits = local.waits.borrow_mut();
-        let Some(entry) = waits.live.get_mut(&self.tag) else { return };
+        let Some(entry) = waits.live.get_mut(self.tag) else { return };
         // keep every address alive even while its SQE remains in the user SQ.
         if entry.submitted && entry.result.is_none() {
             entry.socket.cancel();
             entry.waker = None;
             waits.pending.push_back(self.tag);
         } else {
-            let retired = waits.live.remove(&self.tag);
+            let retired = waits.live.remove(self.tag);
             drop(waits);
             drop(retired);
         }
@@ -159,17 +160,9 @@ fn register(
     permit: Option<RelayPermit>,
 ) -> Registration {
     let local = current();
-    // reserve the high byte for the opcode and low tags for control events.
-    let id = local
-        .id()
-        .checked_add(POLL_CANCEL + 1)
-        .filter(|id| *id < 1 << 56)
-        .expect("socket tag space exhausted");
-    let tag = id | (request.opcode() as u64) << 56;
     let mut waits = local.waits.borrow_mut();
-    waits.pending.push_back(tag);
-    waits.live.insert(
-        tag,
+    let tag = waits.live.insert(
+        (request.opcode() as u64) << 56,
         Entry {
             socket,
             permit,
@@ -179,6 +172,7 @@ fn register(
             result: None,
         },
     );
+    waits.pending.push_back(tag);
     Registration { owner: Rc::downgrade(&local), tag }
 }
 
@@ -237,12 +231,12 @@ impl Registration {
         check_owner(&self.owner)?;
         let local = self.owner.upgrade().ok_or(io::ErrorKind::BrokenPipe)?;
         let mut waits = local.waits.borrow_mut();
-        let entry = waits.live.get_mut(&self.tag).unwrap();
+        let entry = waits.live.get_mut(self.tag).unwrap();
         let Some(n) = entry.result else {
             entry.waker = Some(cx.waker().clone());
             return Poll::Pending;
         };
-        let entry = waits.live.remove(&self.tag).unwrap();
+        let entry = waits.live.remove(self.tag).unwrap();
         self.owner = Weak::new();
         // a payload guard can register more work when dropped.
         drop(waits);
